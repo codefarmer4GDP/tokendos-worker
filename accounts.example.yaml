@@ -1,0 +1,107 @@
+# ==============================================================================
+# TokenDos Worker 多账号槽位与 HTTP 端点配置示例 (accounts.example.yaml)
+# 复制为 accounts.yaml 后按需修改，支持 `tokendos-worker reload` 无损热重载
+# ==============================================================================
+
+worker_id: "worker-prod-node-01"
+admin_listen: "127.0.0.1:9528"
+
+# 本地调用统计与 SQLite (modernc.org/sqlite) 持久化配置（可选，默认启用）
+# 留空 db_path 时默认保存在 accounts.yaml 同目录 tokendos-worker-usage.db（若 /etc/tokendos 只读则落盘 /data/tokendos-worker-usage.db）
+usage:
+  enabled: true
+  db_path: ""
+  retention_days: 90
+
+# 对外提供 OpenAI / Anthropic 兼容 HTTP 推理端点（至少存在 1 把启用中的 api_key 时才启动监听）
+inference:
+  enabled: true
+  listen: "0.0.0.0:9530"
+  # 对外声明的访问地址（例如 http://your-server-ip:9530 或反代域名），用于在管理台生成接入指引
+  public_base_url: ""
+  queue_wait_ms: 3000
+  max_body_bytes: 8388608
+  # 建议通过管理台（http://127.0.0.1:9528）自动生成 API Key。
+  # 注意：accounts.yaml 会保存 API Key、上游密钥与代理账密，请妥善保管并勿提交至版本库；
+  # 若只需单向校验（创建后不在控制台回显明文），可手动删除 key 字段仅保留 key_hash。
+  api_keys: []
+
+slots:
+  # ----------------------------------------------------------------------------
+  # 槽位 1：ChatGPT Plus / Pro Codex 订阅账号（常驻 codex app-server --stdio）
+  # ----------------------------------------------------------------------------
+  - slot_id: "codex-acc-01"
+    engine_type: "CODEX_APP_SERVER"
+    home_dir: "/data/accounts/codex-acc-01"
+    # 规模化防封硬约束：一账号一独立静态住宅代理（个人家宽单号可留空直连）
+    proxy_url: "http://user:password@198.51.100.11:8080"
+    models:
+      - "gpt-6.2-sol"
+      - "gpt-5.3-codex"
+      - "o4-mini"
+    soft_cap_percent: 75
+    max_concurrency: 1
+    # 是否开启 OpenAI Codex FAST 模式（service_tier="fast"，更低延迟，通常会按更高倍率消耗额度）
+    fast_mode: false
+    rhythm_jitter_min_ms: 300
+    rhythm_jitter_max_ms: 900
+    active_window:
+      enabled: true
+      days: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+      start: "08:00"
+      end: "23:30"
+    enabled: true
+
+  # ----------------------------------------------------------------------------
+  # 槽位 2：Claude Pro / Max 订阅账号（常驻 stream-json + 内嵌虚拟 HTTP MCP）
+  # ----------------------------------------------------------------------------
+  - slot_id: "claude-acc-01"
+    engine_type: "CLAUDE_CLI"
+    home_dir: "/data/accounts/claude-acc-01"
+    proxy_url: "http://user:password@198.51.100.12:8080"
+    models:
+      - "claude-sonnet-4-5"
+      - "claude-opus-4-5"
+      - "claude-sonnet-5-5"
+    soft_cap_percent: 75
+    max_concurrency: 1
+    rhythm_jitter_min_ms: 300
+    rhythm_jitter_max_ms: 900
+    active_window:
+      enabled: false
+    enabled: true
+
+  # ----------------------------------------------------------------------------
+  # 槽位 3：Google Antigravity 终端账号（常驻 agy stream-json + 内嵌虚拟 HTTP MCP）
+  # ----------------------------------------------------------------------------
+  - slot_id: "agy-acc-01"
+    engine_type: "ANTIGRAVITY_CLI"
+    home_dir: "/data/accounts/agy-acc-01"
+    proxy_url: "http://user:password@198.51.100.13:8080"
+    models:
+      - "gemini-4-neon-high"
+      - "gemini-4-argon-high"
+      - "gemini-3.8-flash-high"
+      - "claude-opus-5-5-high"
+      - "claude-sonnet-5-5-high"
+    soft_cap_percent: 75
+    max_concurrency: 1
+    rhythm_jitter_min_ms: 300
+    rhythm_jitter_max_ms: 900
+    active_window:
+      enabled: false
+    enabled: true
+
+  # ----------------------------------------------------------------------------
+  # 槽位 4：本地 vLLM / Ollama / 私有 API Key（L0 全能力高并发直通）
+  # ----------------------------------------------------------------------------
+  - slot_id: "local-vllm-01"
+    engine_type: "HTTP_PASSTHROUGH"
+    upstream_base_url: "http://127.0.0.1:11434/v1"
+    upstream_api_key: "ollama"
+    upstream_protocol: "OPENAI"
+    models:
+      - "qwen3-coder-32b"
+    soft_cap_percent: 95
+    max_concurrency: 8
+    enabled: false

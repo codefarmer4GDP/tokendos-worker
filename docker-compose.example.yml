@@ -1,0 +1,32 @@
+version: "3.9"
+
+services:
+  tokendos-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/codefarmer4gdp/tokendos-worker:latest
+    container_name: tokendos-worker
+    restart: unless-stopped
+    ports:
+      # 管理面仅绑定宿主机回环地址，可通过 ssh -L 9528:127.0.0.1:9528 安全访问管理面板与 /metrics
+      # 若需对公网开放 9528 管理面板，请务必在 environment 中配置 TOKENDOS_ADMIN_TOKEN
+      - "127.0.0.1:9528:9528"
+      # 推理 HTTP 端点（建议防火墙仅放行信任出口 IP）
+      - "9530:9530"
+    volumes:
+      # 挂载多账号配置文件（若仅纯只读声明式部署可改为 :ro）
+      - ./accounts.yaml:/etc/tokendos/accounts.yaml
+      # 持久化各槽位独立的官方 CLI OAuth 登录态目录 (/data/accounts/<slot_id>)
+      - ./data/accounts:/data/accounts
+      # 持久化本地调用统计与报表 SQLite 数据库 (/data/usage/tokendos-worker-usage.db)
+      - ./data/usage:/data/usage
+    command: ["run", "--config", "/etc/tokendos/accounts.yaml", "--admin", "0.0.0.0:9528", "--usage-db", "/data/usage/tokendos-worker-usage.db"]
+    tmpfs:
+      # 空只读隔离沙箱与多模态临时文件放内存盘，零磁盘残留
+      - /tmp/tokendos-sandbox:size=64m,mode=1777
+      - /tmp/tokendos-claude-sandbox:size=64m,mode=1777
+      - /tmp/tokendos-agy-sandbox:size=64m,mode=1777
+    environment:
+      - TZ=Asia/Shanghai
+      # - TOKENDOS_ADMIN_TOKEN=please-change-me-strong-token

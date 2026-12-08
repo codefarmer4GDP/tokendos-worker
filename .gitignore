@@ -1,0 +1,36 @@
+# Compiled binaries & build artifacts
+/tokendos-worker
+/tokendos-worker.exe
+dist/
+bin/
+
+# Runtime configs & sensitive credential files (NEVER commit)
+accounts.yaml
+accounts.*.yaml
+accounts.*.yml
+!*example*.yaml
+!*example*.yml
+docker-compose.yml
+docker-compose.override.yml
+.env
+.env.*
+!.env.example
+
+# SQLite usage DB, local slot credentials & backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.tokendos.bak
+*.bak
+data/
+
+# Personal deployment script (keep out of open-source repo)
+deploy.sh
+
+# OS & temporary files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,160 @@
+package admin
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSanitizeLoginOutputAndExtractURL(t *testing.T) {
+	wideRule := strings.Repeat("─", 1000)
+	raw := "\x1b[?25l\x1b[38;5;39m⣷ Signing in...\x1b[0m Open the URL below in your browser:\r\n" +
+		wideRule + "\r\n" +
+		"https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&state=abc123\r\n" +
+		wideRule + "\r\n" +
+		"\x1b]0;Antigravity CLI\x07After authenticating, copy the code displayed in the browser:"
+
+	clean := sanitizeLoginOutput(raw)
+	if strings.Contains(clean, "\x1b") {
+		t.Fatalf("expected ANSI escape sequences stripped, got: %q", clean)
+	}
+	if strings.Contains(clean, strings.Repeat("─", 10)) {
+		t.Fatalf("expected long box rule collapsed, got: %q", clean)
+	}
+	if !strings.Contains(clean, "────") {
+		t.Fatalf("expected collapsed rule preserved, got: %q", clean)
+	}
+
+	gotURL := pickPreferredOAuthURL("", clean, true)
+	wantURL := "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&state=abc123"
+	if gotURL != wantURL {
+		t.Fatalf("pickPreferredOAuthURL = %q, want %q", gotURL, wantURL)
+	}
+}
+
+func TestLoginSessionChunkedOSC8OAuthURL(t *testing.T) {
+	sess := &loginSession{
+		provider: "antigravity",
+		status:   "RUNNING",
+		isPTY:    true,
+		readyCh:  make(chan struct{}),
+	}
+
+	fullURL := "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=XYZ123"
+	chunk1 := "\x1b[34;4m\x1b]8;id=abc;https://accounts.google.com/o/oauth2/auth?access_type=offline&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callb"
+	chunk2 := "ack&state=XYZ123\x07" + fullURL + "\x1b]8;;\x07\r\n" + strings.Repeat("─", 500) + "\r\n"
+
+	_, _ = sess.Write([]byte(chunk1))
+	snap1 := sess.snapshot()
+	if snap1.OAuthURL != "" {
+		t.Fatalf("expected truncated OSC8 chunk NOT to emit partial oauth_url, got: %q", snap1.OAuthURL)
+	}
+
+	_, _ = sess.Write([]byte(chunk2))
+	snap2 := sess.snapshot()
+	if snap2.OAuthURL != fullURL {
+		t.Fatalf("expected full oauth_url after complete chunk, got %q, want %q", snap2.OAuthURL, fullURL)
+	}
+}
+
+func TestLoginSessionSkipsDirectProxyEnv(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://host-proxy:8080")
+	t.Setenv("XDG_CONFIG_HOME", "/tmp/host-xdg")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/host-dbus")
+
+	tmpDir := t.TempDir()
+	mockScript := filepath.Join(tmpDir, "dump-env.sh")
+	scriptBody := "#!/bin/sh\necho \"HTTPS_PROXY=$HTTPS_PROXY XDG=$XDG_CONFIG_HOME DBUS=$DBUS_SESSION_BUS_ADDRESS\"\nexit 0\n"
+	if err := os.WriteFile(mockScript, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write script failed: %v", err)
+	}
+
+	mgr := NewLoginSessionManager()
+	mgr.SetCommandOverride("/bin/sh", mockScript)
+	snap, err := mgr.Start(LoginStartRequest{
+		Provider: "codex",
+		SlotID:   "direct-test",
+		HomeDir:  filepath.Join(tmpDir, "home"),
+		ProxyURL: "direct",
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if !strings.Contains(snap.Output, "HTTPS_PROXY= XDG= DBUS=") {
+		t.Fatalf("expected direct proxy_url and host XDG/DBUS stripped, got output: %q", snap.Output)
+	}
+}
+
+func TestLoginSessionCodexDeviceAuthAndClaudeAuthLoginArgs(t *testing.T) {
+	tmpDir := t.TempDir()
+	echoArgs := filepath.Join(tmpDir, "echo-args.sh")
+	scriptBody := "#!/bin/sh\necho \"ARGS=$*\"\necho \"Open https://auth.openai.com/codex/device\"\nexit 0\n"
+	if err := os.WriteFile(echoArgs, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write script failed: %v", err)
+	}
+
+	mgr := NewLoginSessionManager()
+
+	// Codex device_auth 应调用 codex login --device-auth
+	snapCodex, err := mgr.Start(LoginStartRequest{
+		Provider:   "codex",
+		SlotID:     "codex-dev",
+		HomeDir:    filepath.Join(tmpDir, "codex-home"),
+		CLIBinary:  echoArgs,
+		DeviceAuth: true,
+	})
+	if err != nil {
+		t.Fatalf("codex device_auth start failed: %v", err)
+	}
+	if !strings.Contains(snapCodex.Output, "ARGS=login --device-auth") {
+		t.Fatalf("expected codex login --device-auth args, got: %q", snapCodex.Output)
+	}
+	if snapCodex.OAuthURL != "https://auth.openai.com/codex/device" {
+		t.Fatalf("expected openai device oauth url extracted, got: %q", snapCodex.OAuthURL)
+	}
+
+	// Claude cli_login 应调用 claude auth login
+	snapClaude, err := mgr.Start(LoginStartRequest{
+		Provider:  "claude",
+		SlotID:    "claude-dev",
+		HomeDir:   filepath.Join(tmpDir, "claude-home"),
+		CLIBinary: echoArgs,
+	})
+	if err != nil {
+		t.Fatalf("claude cli_login start failed: %v", err)
+	}
+	if !strings.Contains(snapClaude.Output, "ARGS=auth login") {
+		t.Fatalf("expected claude auth login args, got: %q", snapClaude.Output)
+	}
+}
+
+func TestLoginSessionAuthErrorDetectionAndReset(t *testing.T) {
+	sess := &loginSession{
+		provider: "antigravity",
+		status:   "RUNNING",
+		isPTY:    true,
+		readyCh:  make(chan struct{}),
+	}
+	sess.mu.Lock()
+	sess.inputSubmitted = true
+	sess.mu.Unlock()
+
+	_, _ = sess.Write([]byte("Error exchanging authorization code: invalid_grant\r\nPlease try again:\r\n"))
+	snapErr := sess.snapshot()
+	if snapErr.AuthError == "" {
+		t.Fatalf("expected AuthError populated on invalid_grant after input submission")
+	}
+
+	// 重试输入新授权码应清理旧 AuthError 与缓冲，收到就绪信号后触发退出并保持无 AuthError
+	sess.mu.Lock()
+	sess.authErr = ""
+	sess.afterInputBuf.Reset()
+	sess.mu.Unlock()
+
+	_, _ = sess.Write([]byte("Signed in! Type a message or /help for commands\r\n"))
+	snapOK := sess.snapshot()
+	if snapOK.AuthError != "" {
+		t.Fatalf("expected AuthError cleared on ready signal, got %q", snapOK.AuthError)
+	}
+}
