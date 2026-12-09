@@ -282,6 +282,28 @@ func TestHTTPAPIEndpointsAuthRateLimitBusyAndToolFlow(t *testing.T) {
 		t.Fatalf("expected X-TokenDos-Ignored-Params to contain tool:web_search, got %q", ignored)
 	}
 
+	// 10c. /v1/messages 携带 web_search_20250305 且 tool_choice 强制指向 web_search 时，非严格模式应降级放行
+	anthropicWSReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/messages", bytes.NewReader([]byte(`{
+		"model": "claude-sonnet-4-5",
+		"messages": [{"role":"user","content":"search latest news"}],
+		"tools": [{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+		"tool_choice": {"type":"tool","name":"web_search"}
+	}`)))
+	anthropicWSReq.Header.Set("Authorization", "Bearer "+keyRes.APIKey)
+	resp, err = http.DefaultClient.Do(anthropicWSReq)
+	if err != nil {
+		t.Fatalf("POST /v1/messages with forced web_search failed: %v", err)
+	}
+	anthropicWSBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(anthropicWSBody), "Hello world") {
+		t.Fatalf("expected 200 from /v1/messages with forced web_search, got status=%d body=%s", resp.StatusCode, string(anthropicWSBody))
+	}
+	ignored := resp.Header.Get("X-TokenDos-Ignored-Params")
+	if !strings.Contains(ignored, "tool_choice") || !strings.Contains(ignored, "tool:web_search_20250305") {
+		t.Fatalf("expected X-TokenDos-Ignored-Params to contain tool_choice and tool:web_search_20250305, got %q", ignored)
+	}
+
 	// 11. 修改 Listen 地址后 Reconcile 必须重新绑定新端口
 	prevBound := srv.RuntimeStatus().BoundAddr
 	if _, err := pool.UpdateInferenceConfig(dispatch.InferenceConfigPatch{

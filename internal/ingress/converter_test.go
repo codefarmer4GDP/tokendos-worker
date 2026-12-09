@@ -178,6 +178,47 @@ func TestResponsesNamespaceSubToolsPreserveType(t *testing.T) {
 	}
 }
 
+func TestAnthropicAndChatBuiltinToolStrippedAndToolChoiceNormalized(t *testing.T) {
+	anthropicMixed := []byte(`{
+		"model": "gemini-4-hydrogen",
+		"messages": [{"role": "user", "content": "search news"}],
+		"tools": [
+			{"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
+			{"name": "read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}
+		],
+		"tool_choice": {"type": "tool", "name": "web_search"}
+	}`)
+	cls := classify.Classify(anthropicMixed, http.Header{}, false)
+	req, err := ToCanonicalRequest(anthropicMixed, edgepb.IngressAnthropicMessages, "req-ws-1", "key:1", nil, &cls)
+	if err != nil {
+		t.Fatalf("ToCanonicalRequest failed: %v", err)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "read" {
+		t.Fatalf("expected only client tool 'read' kept, got %+v", req.Tools)
+	}
+	if req.ToolChoice == nil || req.ToolChoice.Mode != "AUTO" {
+		t.Fatalf("expected tool_choice normalized to AUTO, got %+v", req.ToolChoice)
+	}
+
+	chatOnlyBuiltin := []byte(`{
+		"model": "gemini-4-hydrogen",
+		"messages": [{"role": "user", "content": "search"}],
+		"tools": [{"type": "web_search_preview", "name": "web_search"}],
+		"tool_choice": {"type": "function", "function": {"name": "web_search"}}
+	}`)
+	chatCls := classify.Classify(chatOnlyBuiltin, http.Header{}, false)
+	chatReq, err := ToCanonicalRequest(chatOnlyBuiltin, edgepb.IngressOpenAIChat, "req-ws-2", "key:1", nil, &chatCls)
+	if err != nil {
+		t.Fatalf("ToCanonicalRequest chat failed: %v", err)
+	}
+	if len(chatReq.Tools) != 0 {
+		t.Fatalf("expected 0 tools after stripping builtin tool, got %+v", chatReq.Tools)
+	}
+	if chatReq.ToolChoice == nil || chatReq.ToolChoice.Mode != "AUTO" {
+		t.Fatalf("expected chat tool_choice normalized to AUTO, got %+v", chatReq.ToolChoice)
+	}
+}
+
 func TestOpenAIImagePartAndCleanMediaTypeBoundaries(t *testing.T) {
 	// 1. 首尾空白 + 大写 DATA: + image/jpg 归一化 + ;base64 后带换行
 	blk1 := parseOpenAIImagePart(map[string]any{

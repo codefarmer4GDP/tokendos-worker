@@ -85,7 +85,15 @@ func ToCanonicalRequest(rawBody []byte,
 		parseOpenAIChatTools(root["tools"], &tools)
 	}
 
+	policy := effCls.DegradationPolicy
+	if policy == "" {
+		policy = edgepb.PolicyNaturalize
+	}
+
 	toolChoice := parseToolChoice(root["tool_choice"])
+	if policy != edgepb.PolicyStrict {
+		toolChoice = normalizeToolChoiceForNaturalize(toolChoice, root["tools"], tools)
+	}
 	reasoning := parseReasoningConfig(root)
 	outputSchema := parseStructuredOutput(root)
 	sampling := parseSamplingParams(root, effCls.StopSequences)
@@ -96,11 +104,6 @@ func ToCanonicalRequest(rawBody []byte,
 		if cm := mapVal(root["client_metadata"]); cm != nil {
 			workspaceHint = strVal(cm["workspace"])
 		}
-	}
-
-	policy := effCls.DegradationPolicy
-	if policy == "" {
-		policy = edgepb.PolicyNaturalize
 	}
 
 	return &edgepb.CanonicalRequest{
@@ -280,6 +283,9 @@ func parseAnthropicTools(toolsNode any, tools *[]*edgepb.ToolDef) {
 	for _, item := range arr {
 		t, ok := item.(map[string]any)
 		if !ok || t == nil {
+			continue
+		}
+		if _, _, isBuiltin := classify.DetectServerBuiltinTool(t); isBuiltin {
 			continue
 		}
 		name := strings.TrimSpace(strVal(t["name"]))
@@ -509,6 +515,9 @@ func parseOpenAIChatTools(toolsNode any, tools *[]*edgepb.ToolDef) {
 		if !ok || t == nil {
 			continue
 		}
+		if _, _, isBuiltin := classify.DetectServerBuiltinTool(t); isBuiltin {
+			continue
+		}
 		typ := strings.TrimSpace(strVal(t["type"]))
 		if typ == "" {
 			typ = "function"
@@ -667,6 +676,9 @@ func parseResponsesTools(toolsNode any, tools *[]*edgepb.ToolDef) {
 		if !ok || t == nil {
 			continue
 		}
+		if _, _, isBuiltin := classify.DetectServerBuiltinTool(t); isBuiltin {
+			continue
+		}
 		typ := strings.TrimSpace(strVal(t["type"]))
 		if typ == "" {
 			typ = "function"
@@ -813,6 +825,41 @@ func parseToolChoice(tc any) *edgepb.ToolChoice {
 		}
 	}
 	return &edgepb.ToolChoice{Mode: "AUTO"}
+}
+
+func normalizeToolChoiceForNaturalize(tc *edgepb.ToolChoice, rawTools any, parsedTools []*edgepb.ToolDef) *edgepb.ToolChoice {
+	if tc == nil {
+		return nil
+	}
+	if strings.EqualFold(tc.Mode, "ANY_REQUIRED") && len(parsedTools) == 0 {
+		return &edgepb.ToolChoice{Mode: "AUTO"}
+	}
+	if !strings.EqualFold(tc.Mode, "SPECIFIC") || strings.TrimSpace(tc.SpecificName) == "" {
+		return tc
+	}
+	target := strings.ToLower(strings.TrimSpace(tc.SpecificName))
+	for _, pt := range parsedTools {
+		if pt != nil && strings.EqualFold(strings.TrimSpace(pt.Name), target) {
+			return tc
+		}
+	}
+	if classify.IsServerBuiltinToolName(target) {
+		return &edgepb.ToolChoice{Mode: "AUTO"}
+	}
+	if arr, ok := rawTools.([]any); ok {
+		for _, item := range arr {
+			t, ok := item.(map[string]any)
+			if !ok || t == nil {
+				continue
+			}
+			if label, name, isBuiltin := classify.DetectServerBuiltinTool(t); isBuiltin {
+				if target == label || (name != "" && target == name) {
+					return &edgepb.ToolChoice{Mode: "AUTO"}
+				}
+			}
+		}
+	}
+	return tc
 }
 
 func parseReasoningConfig(root map[string]any) *edgepb.ReasoningConfig {

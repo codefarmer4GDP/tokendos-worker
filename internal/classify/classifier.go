@@ -122,13 +122,28 @@ func ClassifyMap(root map[string]any, headers http.Header, strictConfig bool) Cl
 			reasons = append(reasons, "param:seed")
 		}
 
-		if isForcedToolChoice(root["tool_choice"]) {
-			reasons = append(reasons, "param:tool_choice_forced")
+		builtinLabels, builtinNames, clientNames, hasClientTool := inspectTools(root["tools"])
+		forcedToolChoice, tcTarget := inspectForcedToolChoice(root["tool_choice"])
+		forcedBuiltinOnly := false
+		if forcedToolChoice {
+			if tcTarget != "" {
+				forcedBuiltinOnly = builtinNames[tcTarget] || (!clientNames[tcTarget] && IsServerBuiltinToolName(tcTarget))
+			} else {
+				forcedBuiltinOnly = len(builtinLabels) > 0 && !hasClientTool
+			}
+		}
+		if forcedToolChoice {
+			if strictMode || !forcedBuiltinOnly {
+				reasons = append(reasons, "param:tool_choice_forced")
+			} else {
+				addIgnored("tool_choice")
+			}
 		}
 
-		builtinTool := detectServerBuiltinTool(root["tools"])
-		if builtinTool != "" && strictMode {
-			reasons = append(reasons, "tool:"+builtinTool)
+		if strictMode {
+			for _, label := range builtinLabels {
+				reasons = append(reasons, "tool:"+label)
+			}
 		}
 
 		// 2. B 类常规附属参数收集
@@ -159,8 +174,10 @@ func ClassifyMap(root map[string]any, headers http.Header, strictConfig bool) Cl
 
 		// 服务端内置工具（web_search/code_interpreter 等）在 canonical 层不会下发给任何引擎，
 		// NATURALIZE 模式降级为忽略参数，通过 X-TokenDos-Ignored-Params 告知客户端，不再强制 L0
-		if builtinTool != "" && !strictMode {
-			addIgnored("tool:" + builtinTool)
+		if !strictMode {
+			for _, label := range builtinLabels {
+				addIgnored("tool:" + label)
+			}
 		}
 
 		if strictMode && len(ignoredOrder) > 0 && !strictHeader {
@@ -196,78 +213,121 @@ func hasNonNull(root map[string]any, field string) bool {
 	return ok && v != nil
 }
 
-func isForcedToolChoice(tc any) bool {
+func inspectForcedToolChoice(tc any) (bool, string) {
 	if tc == nil {
-		return false
+		return false, ""
 	}
 	if s, ok := tc.(string); ok {
 		mode := strings.ToLower(strings.TrimSpace(s))
-		return mode == "required" || mode == "any"
+		return mode == "required" || mode == "any", ""
 	}
 	if obj, ok := tc.(map[string]any); ok {
 		typ := strings.ToLower(strings.TrimSpace(asString(obj["type"])))
+		var specific string
+		if fn, ok := obj["function"].(map[string]any); ok {
+			specific = strings.ToLower(strings.TrimSpace(asString(fn["name"])))
+		}
+		if specific == "" {
+			specific = strings.ToLower(strings.TrimSpace(asString(obj["name"])))
+		}
+		if specific != "" {
+			return true, specific
+		}
 		if typ == "any" || typ == "required" || typ == "tool" {
+			return true, ""
+		}
+	}
+	return false, ""
+}
+
+// IsServerBuiltinToolName 判断工具名称是否匹配已知服务端内置工具前缀。
+func IsServerBuiltinToolName(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	for _, prefix := range serverBuiltinToolPrefixes {
+		if name == prefix || (strings.HasSuffix(prefix, "_") && strings.HasPrefix(name, prefix)) {
 			return true
 		}
-		if typ == "function" {
-			if fn, ok := obj["function"].(map[string]any); ok {
-				if strings.TrimSpace(asString(fn["name"])) != "" {
-					return true
-				}
-			}
-			return strings.TrimSpace(asString(obj["name"])) != ""
-		}
-		return strings.TrimSpace(asString(obj["name"])) != ""
 	}
 	return false
 }
 
-func detectServerBuiltinTool(toolsRaw any) string {
+// DetectServerBuiltinTool 判断单个工具定义是否为服务端内置工具（如 web_search_20250305、code_interpreter 等）。
+func DetectServerBuiltinTool(tool map[string]any) (label string, name string, ok bool) {
+	if tool == nil {
+		return "", "", false
+	}
+	typ := strings.ToLower(strings.TrimSpace(asString(tool["type"])))
+	name = strings.ToLower(strings.TrimSpace(asString(tool["name"])))
+	if name == "" {
+		if fn, isMap := tool["function"].(map[string]any); isMap {
+			name = strings.ToLower(strings.TrimSpace(asString(fn["name"])))
+		}
+	}
+
+	_, hasInputSchema := tool["input_schema"]
+	_, hasFunction := tool["function"]
+	_, hasParams := tool["parameters"]
+
+	if typ != "" && !clientToolTypes[typ] {
+		for _, prefix := range serverBuiltinToolPrefixes {
+			if strings.HasPrefix(typ, prefix) {
+				return typ, name, true
+			}
+		}
+		if !hasInputSchema && !hasFunction && !hasParams {
+			return typ, name, true
+		}
+	}
+
+	var fnHasParams bool
+	if fn, isMap := tool["function"].(map[string]any); isMap {
+		_, fnHasParams = fn["parameters"]
+	}
+	if IsServerBuiltinToolName(name) && !hasInputSchema && !fnHasParams && !hasParams {
+		return name, name, true
+	}
+	return "", "", false
+}
+
+func inspectTools(toolsRaw any) (builtinLabels []string, builtinNames map[string]bool, clientNames map[string]bool, hasClientTool bool) {
+	builtinNames = make(map[string]bool)
+	clientNames = make(map[string]bool)
 	arr, ok := toolsRaw.([]any)
 	if !ok {
-		return ""
+		return nil, builtinNames, clientNames, false
 	}
+	seenLabel := make(map[string]bool)
 	for _, item := range arr {
 		tool, ok := item.(map[string]any)
 		if !ok || tool == nil {
 			continue
 		}
-		typ := strings.ToLower(strings.TrimSpace(asString(tool["type"])))
-		name := strings.ToLower(strings.TrimSpace(asString(tool["name"])))
-		if name == "" {
+		if label, name, isBuiltin := DetectServerBuiltinTool(tool); isBuiltin {
+			if !seenLabel[label] {
+				seenLabel[label] = true
+				builtinLabels = append(builtinLabels, label)
+			}
+			builtinNames[label] = true
+			if name != "" {
+				builtinNames[name] = true
+			}
+			continue
+		}
+		hasClientTool = true
+		cName := strings.ToLower(strings.TrimSpace(asString(tool["name"])))
+		if cName == "" {
 			if fn, ok := tool["function"].(map[string]any); ok {
-				name = strings.ToLower(strings.TrimSpace(asString(fn["name"])))
+				cName = strings.ToLower(strings.TrimSpace(asString(fn["name"])))
 			}
 		}
-
-		_, hasInputSchema := tool["input_schema"]
-		_, hasFunction := tool["function"]
-		_, hasParams := tool["parameters"]
-
-		if typ != "" && !clientToolTypes[typ] {
-			for _, prefix := range serverBuiltinToolPrefixes {
-				if strings.HasPrefix(typ, prefix) {
-					return typ
-				}
-			}
-			if !hasInputSchema && !hasFunction && !hasParams {
-				return typ
-			}
-		}
-
-		var fnHasParams bool
-		if fn, ok := tool["function"].(map[string]any); ok {
-			_, fnHasParams = fn["parameters"]
-		}
-		for _, prefix := range serverBuiltinToolPrefixes {
-			if name == prefix || (strings.HasSuffix(prefix, "_") && strings.HasPrefix(name, prefix)) {
-				if !hasInputSchema && !fnHasParams && !hasParams {
-					return name
-				}
-			}
+		if cName != "" {
+			clientNames[cName] = true
 		}
 	}
-	return ""
+	return builtinLabels, builtinNames, clientNames, hasClientTool
 }
 
 func extractStopSequences(node any, add func(string)) {

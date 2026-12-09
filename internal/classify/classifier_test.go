@@ -79,3 +79,51 @@ func TestClassifyBuiltinToolDegradesUnlessStrict(t *testing.T) {
 		t.Fatalf("expected L0OnlyReasons to contain tool:web_search, got %+v", strictRes.L0OnlyReasons)
 	}
 }
+
+func TestClassifyForcedToolChoiceForServerBuiltinToolDegrades(t *testing.T) {
+	wsOnly := []byte(`{
+		"model": "gemini-4-hydrogen",
+		"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}],
+		"tool_choice": {"type": "tool", "name": "web_search"}
+	}`)
+	nat := Classify(wsOnly, http.Header{}, false)
+	if nat.RequiresL0Only {
+		t.Fatalf("expected requires_l0_only=false for forced web_search in NATURALIZE, got %+v", nat.L0OnlyReasons)
+	}
+	if nat.IgnoredParamsHeaderValue() != "tool_choice,tool:web_search_20250305" {
+		t.Fatalf("unexpected ignored header: %q", nat.IgnoredParamsHeaderValue())
+	}
+
+	strictHeaders := http.Header{}
+	strictHeaders.Set(HeaderStrict, "true")
+	strict := Classify(wsOnly, strictHeaders, false)
+	if !strict.RequiresL0Only {
+		t.Fatalf("expected requires_l0_only=true in STRICT mode")
+	}
+
+	mixedClientChoice := []byte(`{
+		"model": "gemini-4-hydrogen",
+		"tools": [
+			{"type": "web_search_20250305", "name": "web_search"},
+			{"name": "read", "input_schema": {"type": "object", "properties": {}}}
+		],
+		"tool_choice": {"type": "tool", "name": "read"}
+	}`)
+	clientRes := Classify(mixedClientChoice, http.Header{}, false)
+	if !clientRes.RequiresL0Only || !reflect.DeepEqual(clientRes.L0OnlyReasons, []string{"param:tool_choice_forced"}) {
+		t.Fatalf("expected param:tool_choice_forced for client tool, got %+v", clientRes)
+	}
+
+	mixedBuiltinChoice := []byte(`{
+		"model": "gemini-4-hydrogen",
+		"tools": [
+			{"type": "web_search_20250305", "name": "web_search"},
+			{"name": "read", "input_schema": {"type": "object", "properties": {}}}
+		],
+		"tool_choice": {"type": "tool", "name": "web_search"}
+	}`)
+	builtinRes := Classify(mixedBuiltinChoice, http.Header{}, false)
+	if builtinRes.RequiresL0Only {
+		t.Fatalf("expected requires_l0_only=false when tool_choice targets web_search alongside client tools, got %+v", builtinRes.L0OnlyReasons)
+	}
+}
