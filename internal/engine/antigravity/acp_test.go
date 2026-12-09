@@ -1644,3 +1644,124 @@ func TestAntigravityAuxRequestWithToolsRoutesToACPAndClosesImmediately(t *testin
 		t.Fatalf("expected aux request with tools routed to ACP (1 PID), got %d:\n%s", acpCount, rec)
 	}
 }
+
+func TestAntigravityACPToolsSessionDoesNotBorrowWarmNoToolsOrDetachToWarmPool(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "agy-tools-warm-home")
+	agyCfgDir := filepath.Join(slotHome, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(agyCfgDir, 0o700)
+	_ = os.WriteFile(filepath.Join(agyCfgDir, "oauth_credentials.json"), []byte(`{"gemini_api_key":"AIzaMockKey"}`), 0o600)
+
+	recordFile := filepath.Join(tmpDir, "records_tools_warm.txt")
+	t.Setenv("GO_WANT_MOCK_AGY", "1")
+	t.Setenv("MOCK_AGY_RECORD_FILE", recordFile)
+	t.Setenv("MOCK_AGY_SCENARIO", "")
+
+	eng := New(config.SlotConfig{
+		SlotID:         "agy-tools-warm",
+		EngineType:     config.EngineAntigravityCLI,
+		HomeDir:        slotHome,
+		CLIBinary:      exe,
+		Models:         []string{"gemini-4-neon-high"},
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	eng.SetSessionLimits(4, 15*time.Minute, 10*time.Minute, DefaultAntigravityMaxPromptBytes)
+	eng.SetWarmACPLimits(2, 3*time.Minute, 30*time.Minute, 40)
+	defer eng.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. 先运行 1 轮无工具 ACP 会话 (conv-notools)，留下可借用的空闲无工具 ACP 进程
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-notools-1",
+		ConversationKey: "conv-notools",
+		Model:           "gemini-4-neon-high",
+		Messages: []*edgepb.CanonicalMessage{{
+			Role:   "user",
+			Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "hello no tools"}},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error { return nil }); err != nil {
+		t.Fatalf("notools turn failed: %v", err)
+	}
+
+	// 2. 启动带工具的多模态 ACP 会话 (conv-tools)：不得借用 conv-notools 的热进程，必须冷起第 2 个 PID 并绑定 mcpServers
+	png1x1 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	tools := []*edgepb.ToolDef{{
+		Name:            "Read",
+		Description:     "Read file",
+		InputSchemaJSON: `{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}`,
+	}}
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-tools-1",
+		ConversationKey: "conv-tools",
+		Model:           "gemini-4-neon-high",
+		Tools:           tools,
+		Messages: []*edgepb.CanonicalMessage{{
+			Role: "user",
+			Blocks: []*edgepb.ContentBlock{
+				{Type: "text", Text: "inspect screenshot"},
+				{Type: "image", MediaType: "image/png", DataOrURL: png1x1},
+			},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error { return nil }); err != nil {
+		t.Fatalf("tools ACP turn failed: %v", err)
+	}
+
+	rec1, err := os.ReadFile(recordFile)
+	if err != nil {
+		t.Fatalf("read recordFile: %v", err)
+	}
+	if got := strings.Count(string(rec1), "MODE=acp PID="); got != 2 {
+		t.Fatalf("expected tools ACP session to spawn a fresh ACP PID instead of borrowing warm no-tools proc, got %d:\n%s", got, string(rec1))
+	}
+
+	// 3. 释放 conv-tools 会话：带工具 ACP 进程不得回流进 idleACPProcs 热池
+	eng.mu.Lock()
+	toolsSess := eng.sessions["conv-tools"]
+	if toolsSess != nil {
+		delete(eng.sessions, "conv-tools")
+		delete(eng.sessionsByID, toolsSess.id)
+	}
+	eng.mu.Unlock()
+	if toolsSess == nil {
+		t.Fatalf("expected conv-tools session present")
+	}
+	toolsSess.releaseOrClose("evict tools session")
+
+	eng.mu.Lock()
+	warmLen := len(eng.idleACPProcs)
+	eng.mu.Unlock()
+	if warmLen != 0 {
+		t.Fatalf("expected hasTools ACP process not returned to idleACPProcs, got warmLen=%d", warmLen)
+	}
+
+	// 4. conv-notools 中途新增工具时也必须冷起新 ACP 进程（第 3 个 PID），不得在原无工具进程上原地重置
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-notools-gain-tools",
+		ConversationKey: "conv-notools",
+		Model:           "gemini-4-neon-high",
+		Tools:           tools,
+		Messages: []*edgepb.CanonicalMessage{
+			{Role: "user", Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "hello no tools"}}},
+			{Role: "assistant", Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "ACP_TEXT_OK"}}},
+			{Role: "user", Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "now read file"}}},
+		},
+	}, func(ev *edgepb.CanonicalEvent) error { return nil }); err != nil {
+		t.Fatalf("conv-notools gaining tools failed: %v", err)
+	}
+
+	rec2, err := os.ReadFile(recordFile)
+	if err != nil {
+		t.Fatalf("read recordFile after gain tools: %v", err)
+	}
+	if got := strings.Count(string(rec2), "MODE=acp PID="); got != 3 {
+		t.Fatalf("expected ACP session gaining tools to cold-start a fresh 3rd ACP PID, got %d:\n%s", got, string(rec2))
+	}
+}

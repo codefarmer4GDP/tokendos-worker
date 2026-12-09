@@ -910,7 +910,7 @@ func (s *agySession) handleACPProcExited(proc *acpProcHandle, err error) {
 func (s *agySession) detachReusableACPProc() (*acpProcHandle, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.inFlight || !s.procRunning || s.procMode != agyProcModeACP || s.acpProc == nil {
+	if s.closed || s.inFlight || s.hasTools || !s.procRunning || s.procMode != agyProcModeACP || s.acpProc == nil {
 		return nil, time.Time{}
 	}
 	if s.activeRound != nil || s.acpPromptRPCID != 0 || len(s.acpPendingRPCs) > 0 || len(s.dispatchedPending) > 0 || len(s.queuedTools) > 0 {
@@ -1071,7 +1071,7 @@ func (e *Engine) inferACP(
 		_, _, warmMaxAge, warmMaxSessions := e.warmACPLimitsLocked()
 		e.mu.Unlock()
 		sess.mu.Lock()
-		if sess.acpProc != nil && sess.acpProc.shouldRecycle(time.Now(), warmMaxAge, warmMaxSessions) {
+		if len(sess.currentTools) > 0 || (sess.acpProc != nil && sess.acpProc.shouldRecycle(time.Now(), warmMaxAge, warmMaxSessions)) {
 			recycleBeforeClean = true
 		}
 		sess.mu.Unlock()
@@ -1095,7 +1095,7 @@ func (e *Engine) inferACP(
 	}
 
 	sess.mu.Lock()
-	hasTools := sess.hasTools
+	hasTools := len(sess.currentTools) > 0
 	sess.mu.Unlock()
 	if err := sess.ensureACPSessionAndModel(ctx, sysPrompt, hasTools, req.Model, resolvedModel, resolvedEffort); err != nil {
 		// 若借用的空闲 ACP 进程在分配瞬间恰好退出，回退为冷起新进程重试一次
@@ -1557,7 +1557,8 @@ func (s *agySession) ensureACPProcess(ctx context.Context, model, effort string,
 		return false, false, fmt.Errorf("antigravity: 写入 ACP 会话沙箱规则文件失败: %w", err)
 	}
 
-	if !forceRestart {
+	// 带工具会话每次新会话/重建需独立冷起 agy acp 进程绑定 mcpServers，避免复用无工具热进程后 mcp_td_* 未暴露
+	if !forceRestart && !hasTools {
 		if warm := s.engine.acquireWarmACPProc(curAuthFP, curProxy, curCredEpoch, s); warm != nil {
 			s.attachWarmACPProc(warm)
 			return true, true, nil
