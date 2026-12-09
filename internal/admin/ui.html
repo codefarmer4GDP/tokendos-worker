@@ -7445,6 +7445,7 @@
       const val = inp ? inp.value.trim() : '';
       const sid = state.cliLoginSession?.session_id;
       if (!sid || !val) return;
+      stopCLILoginPoll();
       state.cliVerifying = true;
       const sendBtn = document.getElementById('btn-cli-send-input');
       if (inp) inp.disabled = true;
@@ -7827,6 +7828,7 @@
       const sid = state.editCliLoginSession?.session_id;
       const slotId = state.editingSlotId;
       if (!sid || !val) return;
+      stopEditCLILoginPoll();
       state.editCliVerifying = true;
       const sendBtn = document.getElementById('btn-edit-cli-send');
       if (inp) inp.disabled = true;

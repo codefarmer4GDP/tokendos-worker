@@ -72,3 +72,21 @@ func attachPTY(cmd *exec.Cmd, slave *os.File) {
 		Ctty:    0,
 	}
 }
+
+func signalLoginProcess(cmd *exec.Cmd, forceKill bool) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	sig := syscall.SIGTERM
+	if forceKill {
+		sig = syscall.SIGKILL
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, sig); err == nil {
+		return
+	}
+	if forceKill {
+		_ = cmd.Process.Kill()
+	} else {
+		_ = cmd.Process.Signal(sig)
+	}
+}

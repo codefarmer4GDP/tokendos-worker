@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeLoginOutputAndExtractURL(t *testing.T) {
@@ -157,4 +158,115 @@ func TestLoginSessionAuthErrorDetectionAndReset(t *testing.T) {
 	if snapOK.AuthError != "" {
 		t.Fatalf("expected AuthError cleared on ready signal, got %q", snapOK.AuthError)
 	}
+}
+
+func TestLoginSessionAgyOnboardingScreenCompletesAndTerminatesStubbornPTY(t *testing.T) {
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "agy-home")
+	mockAgy := filepath.Join(tmpDir, "mock-agy-onboarding.sh")
+	scriptBody := `#!/bin/sh
+echo "Open https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz"
+IFS= read -r code
+echo "Welcome to Antigravity CLI!"
+echo "Choose your color scheme:"
+echo "  > terminal"
+while :; do
+  sleep 1
+done
+`
+	if err := os.WriteFile(mockAgy, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write mock agy script failed: %v", err)
+	}
+
+	mgr := NewLoginSessionManager()
+	defer mgr.CloseAll()
+
+	snap, err := mgr.Start(LoginStartRequest{
+		Provider:  "antigravity",
+		SlotID:    "agy-onboard",
+		HomeDir:   slotHome,
+		CLIBinary: mockAgy,
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if !strings.HasPrefix(snap.OAuthURL, "https://accounts.google.com/") {
+		t.Fatalf("expected google oauth url, got %q", snap.OAuthURL)
+	}
+
+	if _, err := mgr.SendInput(snap.SessionID, "4/0AfMockAuthCode"); err != nil {
+		t.Fatalf("SendInput failed: %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok := mgr.Get(snap.SessionID)
+		if !ok {
+			t.Fatalf("session disappeared")
+		}
+		if cur.Status == "SUCCEEDED" {
+			return
+		}
+		if cur.Status == "FAILED" || cur.Status == "CANCELED" {
+			t.Fatalf("unexpected terminal status %s (err=%q auth_err=%q)", cur.Status, cur.Error, cur.AuthError)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cur, _ := mgr.Get(snap.SessionID)
+	t.Fatalf("expected session to reach SUCCEEDED after onboarding screen, still %s (output=%q)", cur.Status, cur.Output)
+}
+
+func TestLoginSessionAgyTokenFileWatcherCompletesSession(t *testing.T) {
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "agy-token-watch")
+	mockAgy := filepath.Join(tmpDir, "mock-agy-token-only.sh")
+	scriptBody := `#!/bin/sh
+echo "Open https://accounts.google.com/o/oauth2/auth?client_id=test&state=tok"
+IFS= read -r code
+mkdir -p "$HOME/.gemini/antigravity-cli"
+cat > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" <<'EOF'
+{"token":{"access_token":"at-new","refresh_token":"1//rt-new"},"auth_method":"consumer"}
+EOF
+echo "Custom unrecognized TUI banner"
+while :; do
+  sleep 1
+done
+`
+	if err := os.WriteFile(mockAgy, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write mock agy script failed: %v", err)
+	}
+
+	mgr := NewLoginSessionManager()
+	defer mgr.CloseAll()
+
+	snap, err := mgr.Start(LoginStartRequest{
+		Provider:  "antigravity",
+		SlotID:    "agy-watch",
+		HomeDir:   slotHome,
+		CLIBinary: mockAgy,
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	if _, err := mgr.SendInput(snap.SessionID, "4/0AfMockAuthCode"); err != nil {
+		t.Fatalf("SendInput failed: %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok := mgr.Get(snap.SessionID)
+		if !ok {
+			t.Fatalf("session disappeared")
+		}
+		if cur.Status == "SUCCEEDED" {
+			return
+		}
+		if cur.Status == "FAILED" || cur.Status == "CANCELED" {
+			t.Fatalf("unexpected terminal status %s (err=%q auth_err=%q)", cur.Status, cur.Error, cur.AuthError)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cur, _ := mgr.Get(snap.SessionID)
+	t.Fatalf("expected token watcher to mark session SUCCEEDED, still %s (output=%q)", cur.Status, cur.Output)
 }

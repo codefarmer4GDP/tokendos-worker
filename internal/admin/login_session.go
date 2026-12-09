@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	tdauth "github.com/codefarmer4GDP/tokendos-worker/internal/auth"
 	tdruntime "github.com/codefarmer4GDP/tokendos-worker/internal/runtime"
 )
 
@@ -159,32 +162,142 @@ type LoginSessionSnapshot struct {
 }
 
 type loginSession struct {
-	mu             sync.RWMutex
-	sessionID      string
-	provider       string
-	slotID         string
-	homeDir        string
-	status         string
-	oauthURL       string
-	rawBuf         strings.Builder
-	outputBuf      strings.Builder
-	errMsg         string
-	authErr        string
-	stdin          io.WriteCloser
-	ptyMaster      *os.File
-	isPTY          bool
-	autoSelectOnce sync.Once
-	autoExitOnce   sync.Once
-	inputSubmitted bool
-	afterInputBuf  strings.Builder
-	cancel         context.CancelFunc
-	readyCh        chan struct{}
-	readyOnce      sync.Once
+	mu               sync.RWMutex
+	sessionID        string
+	provider         string
+	slotID           string
+	homeDir          string
+	status           string
+	oauthURL         string
+	rawBuf           strings.Builder
+	outputBuf        strings.Builder
+	errMsg           string
+	authErr          string
+	cmd              *exec.Cmd
+	stdin            io.WriteCloser
+	ptyMaster        *os.File
+	isPTY            bool
+	autoSelectOnce   sync.Once
+	autoExitOnce     sync.Once
+	tokenWatchOnce   sync.Once
+	inputSubmitted   bool
+	loginVerified    bool
+	preInputTokenSig string
+	afterInputBuf    strings.Builder
+	procExitedCh     chan struct{}
+	cancel           context.CancelFunc
+	readyCh          chan struct{}
+	readyOnce        sync.Once
+}
+
+func readAgyTokenSignature(homeDir string) string {
+	tokenPath := tdauth.AgyTokenFilePath(homeDir)
+	if tokenPath == "" {
+		return ""
+	}
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil || !tdauth.HasAgyRefreshToken(raw) {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%d:%s", info.ModTime().UnixNano(), hex.EncodeToString(sum[:8]))
 }
 
 func (ls *loginSession) markReady() {
 	ls.readyOnce.Do(func() {
 		close(ls.readyCh)
+	})
+}
+
+func (ls *loginSession) triggerAgyAutoExit() {
+	ls.autoExitOnce.Do(func() {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			ls.mu.RLock()
+			stdin := ls.stdin
+			cmd := ls.cmd
+			master := ls.ptyMaster
+			exitedCh := ls.procExitedCh
+			cancelFn := ls.cancel
+			stillRunning := ls.status == "RUNNING"
+			ls.mu.RUnlock()
+			if !stillRunning {
+				return
+			}
+			if stdin != nil {
+				_, _ = io.WriteString(stdin, "\x04")
+				time.Sleep(80 * time.Millisecond)
+				_, _ = io.WriteString(stdin, "\x04")
+			}
+			if exitedCh == nil {
+				return
+			}
+			select {
+			case <-exitedCh:
+				return
+			case <-time.After(600 * time.Millisecond):
+			}
+			signalLoginProcess(cmd, false)
+			select {
+			case <-exitedCh:
+				return
+			case <-time.After(600 * time.Millisecond):
+			}
+			signalLoginProcess(cmd, true)
+			if master != nil {
+				_ = master.Close()
+			}
+			if cancelFn != nil {
+				cancelFn()
+			}
+		}()
+	})
+}
+
+func (ls *loginSession) startAgyTokenWatcher() {
+	ls.tokenWatchOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for range ticker.C {
+				ls.mu.RLock()
+				stillRunning := ls.status == "RUNNING"
+				alreadyVerified := ls.loginVerified
+				submitted := ls.inputSubmitted
+				hasAuthErr := ls.authErr != ""
+				homeDir := ls.homeDir
+				preSig := ls.preInputTokenSig
+				exitedCh := ls.procExitedCh
+				ls.mu.RUnlock()
+
+				if !stillRunning || alreadyVerified {
+					return
+				}
+				if exitedCh != nil {
+					select {
+					case <-exitedCh:
+						return
+					default:
+					}
+				}
+				if submitted && !hasAuthErr {
+					if curSig := readAgyTokenSignature(homeDir); curSig != "" && curSig != preSig {
+						ls.mu.Lock()
+						if ls.status == "RUNNING" && !ls.loginVerified && ls.authErr == "" {
+							ls.loginVerified = true
+							ls.mu.Unlock()
+							ls.triggerAgyAutoExit()
+							return
+						}
+						ls.mu.Unlock()
+					}
+				}
+			}
+		}()
 	})
 }
 
@@ -242,7 +355,10 @@ func (ls *loginSession) Write(p []byte) (int, error) {
 				strings.Contains(afterLower, "authentication failed") ||
 				strings.Contains(afterLower, "try again") ||
 				strings.Contains(afterLower, "failed to sign in")
-			hasReadySignal := strings.Contains(afterLower, "/help") ||
+			hasReadySignal := strings.Contains(afterLower, "welcome to antigravity cli") ||
+				strings.Contains(afterLower, "choose your color scheme") ||
+				strings.Contains(afterLower, "terms of service") ||
+				strings.Contains(afterLower, "/help") ||
 				strings.Contains(afterLower, "shift+tab") ||
 				strings.Contains(afterLower, "ask anything") ||
 				strings.Contains(afterLower, "type a message") ||
@@ -253,6 +369,7 @@ func (ls *loginSession) Write(p []byte) (int, error) {
 				ls.authErr = "授权码校验失败，请检查授权码是否完整或已过期后重试"
 			} else if hasReadySignal {
 				ls.authErr = ""
+				ls.loginVerified = true
 				triggerAutoExit = true
 			}
 		}
@@ -275,20 +392,7 @@ func (ls *loginSession) Write(p []byte) (int, error) {
 	}
 
 	if triggerAutoExit {
-		ls.autoExitOnce.Do(func() {
-			go func() {
-				time.Sleep(400 * time.Millisecond)
-				ls.mu.RLock()
-				stdin := ls.stdin
-				stillRunning := ls.status == "RUNNING"
-				ls.mu.RUnlock()
-				if stillRunning && stdin != nil {
-					_, _ = io.WriteString(stdin, "\x04")
-					time.Sleep(80 * time.Millisecond)
-					_, _ = io.WriteString(stdin, "\x04")
-				}
-			}()
-		})
+		ls.triggerAgyAutoExit()
 	}
 
 	return len(p), nil
@@ -476,13 +580,15 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 
 	sessID := fmt.Sprintf("login-%d-%d", time.Now().UnixMilli(), m.seq.Add(1))
 	sess := &loginSession{
-		sessionID: sessID,
-		provider:  provider,
-		slotID:    slotID,
-		homeDir:   targetHome,
-		status:    "RUNNING",
-		cancel:    cancel,
-		readyCh:   make(chan struct{}),
+		sessionID:    sessID,
+		provider:     provider,
+		slotID:       slotID,
+		homeDir:      targetHome,
+		status:       "RUNNING",
+		cmd:          cmd,
+		procExitedCh: make(chan struct{}),
+		cancel:       cancel,
+		readyCh:      make(chan struct{}),
 	}
 
 	usePTY := provider == "antigravity" && overrideBin == ""
@@ -550,6 +656,7 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 	go func() {
 		defer releaseLoginActive()
 		waitErr := cmd.Wait()
+		close(sess.procExitedCh)
 		if ptyReadDone != nil {
 			select {
 			case <-ptyReadDone:
@@ -589,7 +696,14 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 			sess.markReady()
 			return
 		}
-		if waitErr != nil {
+		loginVerified := sess.loginVerified
+		if !loginVerified && sess.provider == "antigravity" && sess.inputSubmitted && sess.authErr == "" {
+			if curSig := readAgyTokenSignature(sess.homeDir); curSig != "" && curSig != sess.preInputTokenSig {
+				loginVerified = true
+				sess.loginVerified = true
+			}
+		}
+		if waitErr != nil && !loginVerified {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				sess.status = "FAILED"
 				sess.errMsg = "登录超时（15 分钟未完成授权）"
@@ -667,10 +781,15 @@ func (m *LoginSessionManager) SendInput(sessionID, input string) (LoginSessionSn
 	}
 	stdin := sess.stdin
 	isPTY := sess.isPTY
+	provider := sess.provider
+	homeDir := sess.homeDir
 	if isPTY {
 		sess.inputSubmitted = true
 		sess.authErr = ""
 		sess.afterInputBuf.Reset()
+		if provider == "antigravity" {
+			sess.preInputTokenSig = readAgyTokenSignature(homeDir)
+		}
 	}
 	sess.mu.Unlock()
 
@@ -683,6 +802,9 @@ func (m *LoginSessionManager) SendInput(sessionID, input string) (LoginSessionSn
 	}
 	if _, err := io.WriteString(stdin, trimmed+suffix); err != nil {
 		return sess.snapshot(), fmt.Errorf("写入登录会话 stdin 失败: %w", err)
+	}
+	if isPTY && provider == "antigravity" {
+		sess.startAgyTokenWatcher()
 	}
 
 	// 短暂等待子进程处理输入后更新输出状态
@@ -713,6 +835,7 @@ func (m *LoginSessionManager) Cancel(sessionID string) bool {
 	if sess.status == "RUNNING" {
 		sess.status = "CANCELED"
 	}
+	cmd := sess.cmd
 	master := sess.ptyMaster
 	sess.ptyMaster = nil
 	stdin := sess.stdin
@@ -724,6 +847,7 @@ func (m *LoginSessionManager) Cancel(sessionID string) bool {
 	} else if stdin != nil {
 		_ = stdin.Close()
 	}
+	signalLoginProcess(cmd, true)
 	if cancelFn != nil {
 		cancelFn()
 	}
