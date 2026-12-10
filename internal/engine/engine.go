@@ -352,6 +352,7 @@ var (
 		regexp.MustCompile(`(?i)Working directory:\s*([^\r\n]+)`),
 		regexp.MustCompile(`(?i)current working directory is\s+([^\r\n]+)`),
 		regexp.MustCompile(`(?i)<cwd>\s*([^\r\n<]+)\s*</cwd>`),
+		regexp.MustCompile(`(?im)^[ \t]*Active Workspaces:\s*\r?\n[ \t]*-\s*([^\r\n]+)`),
 	}
 )
 

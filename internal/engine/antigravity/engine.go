@@ -947,6 +947,14 @@ func (s *agySession) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, 
 	toolName := strings.TrimPrefix(params.Name, MCPPrefix)
 	toolName = strings.TrimPrefix(toolName, "td/")
 	toolName = strings.TrimPrefix(toolName, "td_")
+	s.mu.Lock()
+	for _, td := range s.currentTools {
+		if td != nil && sanitizeMCPToolName(td.Name) == toolName {
+			toolName = strings.TrimSpace(td.Name)
+			break
+		}
+	}
+	s.mu.Unlock()
 
 	var engineCallID string
 	var metaConvID string

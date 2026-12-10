@@ -194,3 +194,46 @@ func TestFormatCompactMCPToolsPreservesEscalationConstraint(t *testing.T) {
 		t.Fatalf("expected non-contract property description stripped under tight budget, got %v", cmdProp["description"])
 	}
 }
+
+func TestFormatCompactMCPToolsSanitizesNamesAndGeminiSchemas(t *testing.T) {
+	tools := []*edgepb.ToolDef{
+		{
+			Name:        "mcp/td:read.file",
+			Description: "Read file",
+			InputSchemaJSON: `{
+				"type": "OBJECT",
+				"properties": {
+					"path": {"type": "STRING", "description": null},
+					"nullable": {"type": null},
+					"union": {"type": ["INTEGER", "null"]}
+				}
+			}`,
+		},
+	}
+
+	formatted := FormatCompactMCPTools(tools, DefaultMCPToolTokenBudget)
+	if len(formatted) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(formatted))
+	}
+	if formatted[0]["name"] != "mcp__td__read_file" {
+		t.Fatalf("unexpected sanitized tool name: %v", formatted[0]["name"])
+	}
+	schema := formatted[0]["inputSchema"].(map[string]any)
+	if schema["type"] != "object" {
+		t.Fatalf("expected lowercase object type, got %v", schema["type"])
+	}
+	props := schema["properties"].(map[string]any)
+	pathProp := props["path"].(map[string]any)
+	if pathProp["type"] != "string" {
+		t.Fatalf("expected lowercase string type, got %v", pathProp["type"])
+	}
+	if _, hasNullDesc := pathProp["description"]; hasNullDesc {
+		t.Fatalf("expected null description removed, got %v", pathProp["description"])
+	}
+	if props["nullable"].(map[string]any)["type"] != "string" {
+		t.Fatalf("expected null type normalized to string, got %v", props["nullable"])
+	}
+	if props["union"].(map[string]any)["type"] != "integer" {
+		t.Fatalf("expected union type normalized to integer, got %v", props["union"])
+	}
+}

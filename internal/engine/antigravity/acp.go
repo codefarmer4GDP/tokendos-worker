@@ -1837,6 +1837,9 @@ func (s *agySession) ensureACPSessionAndModel(
 		agyMeta := map[string]any{
 			"disableBuiltInTools": true,
 		}
+		if hasTools {
+			agyMeta["eagerMcpServers"] = []string{"td"}
+		}
 		cleanSys := engine.ScrubAntigravitySystemIdentity(sysPrompt)
 		if strings.TrimSpace(cleanSys) != "" {
 			agyMeta["systemPrompt"] = map[string]any{

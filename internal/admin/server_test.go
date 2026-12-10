@@ -2247,7 +2247,7 @@ exit 0
 		t.Fatalf("expected slot email and display_name resolved to agy-login-user@gmail.com, got %+v", slBody.Slots)
 	}
 
-	// 3. 验证 UI 包含自动保存开关与授权校验状态提示
+	// 3. 验证 UI 包含自动保存提示、授权校验状态提示，以及仅 HTTP 模式显示提交按钮
 	uiResp, err := http.Get(ts.URL + "/")
 	if err != nil || uiResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET / failed: %v", err)
@@ -2255,7 +2255,7 @@ exit 0
 	uiBytes, _ := io.ReadAll(uiResp.Body)
 	uiResp.Body.Close()
 	uiStr := string(uiBytes)
-	for _, needle := range []string{"cli-auto-save", "btn-cli-send-input", "btn-edit-cli-send", "校验成功！"} {
+	for _, needle := range []string{"cli-auto-save-hint", "btn-cli-send-input", "btn-edit-cli-send", "校验成功！", "btn-submit-slot"} {
 		if !strings.Contains(uiStr, needle) {
 			t.Fatalf("expected embedded UI HTML to contain %q", needle)
 		}

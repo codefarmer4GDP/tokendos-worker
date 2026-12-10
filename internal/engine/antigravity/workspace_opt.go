@@ -137,6 +137,27 @@ func writeFileIfChanged(path string, data []byte, perm os.FileMode) error {
 	return os.WriteFile(path, data, perm)
 }
 
+func sanitizeMCPToolName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-':
+			b.WriteByte(c)
+		case c == '/' || c == ':':
+			b.WriteString("__")
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
 // estimateAgyTokens 按 agy 源码口径 ceil(UTF-8 bytes / 3) 估算字符串 token 数。
 func estimateAgyTokens(s string) int {
 	if s == "" {
@@ -173,14 +194,19 @@ func FormatCompactMCPTools(currentTools []*edgepb.ToolDef, tokenBudget int) []ma
 		if strings.TrimSpace(t.InputSchemaJSON) != "" {
 			if err := json.Unmarshal([]byte(t.InputSchemaJSON), &schema); err == nil && schema != nil {
 				cleanSchemaDecor(schema, maxSinglePropDescBytes)
-				if _, ok := schema["type"]; !ok {
+				if tp, ok := schema["type"].(string); !ok || tp != "object" {
 					schema["type"] = "object"
 				}
+				if _, ok := schema["properties"].(map[string]any); !ok {
+					schema["properties"] = map[string]any{}
+				}
+			} else {
+				schema = map[string]any{"type": "object", "properties": map[string]any{}}
 			}
 		}
 		desc := compactToolDescription(t.Description, maxSingleToolDescBytes)
 		entry := map[string]any{
-			"name":        t.Name,
+			"name":        sanitizeMCPToolName(t.Name),
 			"inputSchema": schema,
 		}
 		if desc != "" {
@@ -211,28 +237,37 @@ func FormatCompactMCPTools(currentTools []*edgepb.ToolDef, tokenBudget int) []ma
 	return out
 }
 
-// cleanSchemaDecor 递归移除非验证装饰字段 ($schema/title/examples) 并瘦身 description。
+// cleanSchemaDecor 递归移除非验证装饰字段 ($schema/title/examples)、规范化 type/null 节点并瘦身 description。
 func cleanSchemaDecor(node any, propDescLimit int) {
 	switch v := node.(type) {
 	case map[string]any:
 		delete(v, "$schema")
 		delete(v, "title")
 		delete(v, "examples")
-		if d, ok := v["description"].(string); ok {
-			// 无 properties 的 object 或包含 anyOf/oneOf 变体说明的字段适当放宽上限
-			limit := propDescLimit
-			if isContractSchemaNode(v, d) && limit > 0 {
-				limit = limit * 2
-			}
-			compacted := compactToolDescription(d, limit)
-			if compacted == "" {
-				delete(v, "description")
+		normalizeSchemaType(v)
+		if rawDesc, hasDesc := v["description"]; hasDesc {
+			if d, ok := rawDesc.(string); ok {
+				// 无 properties 的 object 或包含 anyOf/oneOf 变体说明的字段适当放宽上限
+				limit := propDescLimit
+				if isContractSchemaNode(v, d) && limit > 0 {
+					limit = limit * 2
+				}
+				compacted := compactToolDescription(d, limit)
+				if compacted == "" {
+					delete(v, "description")
+				} else {
+					v["description"] = compacted
+				}
 			} else {
-				v["description"] = compacted
+				delete(v, "description")
 			}
 		}
 		if props, ok := v["properties"].(map[string]any); ok {
-			for _, child := range props {
+			for k, child := range props {
+				if _, isMap := child.(map[string]any); !isMap {
+					props[k] = map[string]any{"type": "string"}
+					continue
+				}
 				cleanSchemaDecor(child, propDescLimit)
 			}
 		}
@@ -253,6 +288,48 @@ func cleanSchemaDecor(node any, propDescLimit int) {
 		for _, item := range v {
 			cleanSchemaDecor(item, propDescLimit)
 		}
+	}
+}
+
+func normalizeSchemaType(v map[string]any) {
+	typeVal, hasType := v["type"]
+	if !hasType {
+		return
+	}
+	inferFallback := func() string {
+		if _, ok := v["properties"].(map[string]any); ok {
+			return "object"
+		}
+		if _, ok := v["items"]; ok {
+			return "array"
+		}
+		return "string"
+	}
+	switch tv := typeVal.(type) {
+	case string:
+		lower := strings.ToLower(strings.TrimSpace(tv))
+		if lower == "" || lower == "null" {
+			v["type"] = inferFallback()
+		} else {
+			v["type"] = lower
+		}
+	case []any:
+		chosen := ""
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				lower := strings.ToLower(strings.TrimSpace(s))
+				if lower != "" && lower != "null" {
+					chosen = lower
+					break
+				}
+			}
+		}
+		if chosen == "" {
+			chosen = inferFallback()
+		}
+		v["type"] = chosen
+	default:
+		v["type"] = inferFallback()
 	}
 }
 

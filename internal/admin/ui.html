@@ -3051,6 +3051,7 @@
                 </div>
                 <div class="row-flex">
                   <button type="button" class="btn xs primary" onclick="openModelDiscoveryForAdd()">自动发现可用模型</button>
+                  <button type="button" class="btn xs primary" id="btn-bound-save-slot" style="display:none;" onclick="submitAddSlot({ autoSaved: true })">保存并上线账号</button>
                   <button type="button" class="btn xs" onclick="resetAuthPanelState()">重新绑定</button>
                 </div>
               </div>
@@ -3097,7 +3098,7 @@
                   <span>仅申请推理权限 (Setup Token / user:inference)</span>
                 </label>
                 <div>
-                  <button type="button" class="btn primary sm" id="btn-submit-import" onclick="submitAuthImport()">验证并写入账号</button>
+                  <button type="button" class="btn primary sm" id="btn-submit-import" onclick="submitAuthImport()">验证并保存账号</button>
                 </div>
               </div>
 
@@ -3110,10 +3111,7 @@
                     <button type="button" class="btn sm" id="btn-cli-copy-url" onclick="copyCLILoginUrl()" style="display:none;">复制授权链接</button>
                     <button type="button" class="btn danger sm" id="btn-cli-login-cancel" onclick="cancelCLILogin()" style="display:none;">取消</button>
                   </div>
-                  <label class="check-label" style="font-size:12px;">
-                    <input type="checkbox" id="cli-auto-save" checked />
-                    <span>校验通过后自动保存并上线</span>
-                  </label>
+                  <span class="muted" id="cli-auto-save-hint" style="font-size:12px;">验证登录成功后将自动保存并上线账号</span>
                 </div>
                 <div id="cli-session-box" style="display:none;flex-direction:column;gap:6px;">
                   <div id="cli-status-line" class="notice-bar" style="padding:7px 10px;font-size:12px;font-weight:600;"></div>
@@ -3147,7 +3145,7 @@
         <span class="muted">所有凭据仅保存在本机隔离目录，绝不上传第三方</span>
         <div class="row-flex">
           <button type="button" class="btn sm" onclick="closeAddSlotModal()">取消</button>
-          <button type="button" class="btn primary sm" id="btn-submit-slot" onclick="submitAddSlot()">创建并启动账号</button>
+          <button type="button" class="btn primary sm" id="btn-submit-slot" style="display:none;" onclick="submitAddSlot()">创建并启动账号</button>
         </div>
       </div>
     </div>
@@ -7072,8 +7070,8 @@
       const submitImportBtn = document.getElementById('btn-submit-import');
       if (submitImportBtn) {
         submitImportBtn.textContent = (provider === 'antigravity' && method === 'refresh_token')
-          ? '离线写入本地令牌'
-          : '验证并写入账号';
+          ? '离线写入并保存账号'
+          : '验证并保存账号';
       }
       document.getElementById('cookie-setup-token-wrap').style.display = 'none';
       taEl.value = '';
@@ -7116,8 +7114,11 @@
     }
 
     function updateSubmitSlotButtonLabel() {
-      const cliOk = String(state.cliLoginSession?.status || '').toLowerCase() === 'succeeded';
-      document.getElementById('btn-submit-slot').textContent = (state.boundCredential || cliOk) ? '保存并上线账号' : '创建并启动账号';
+      const btn = document.getElementById('btn-submit-slot');
+      if (!btn) return;
+      const isHttp = document.getElementById('add-engine-type')?.value === 'HTTP_PASSTHROUGH';
+      btn.style.display = isHttp ? 'inline-flex' : 'none';
+      btn.textContent = '创建并启动账号';
     }
 
     function resetAuthPanelState() {
@@ -7130,6 +7131,8 @@
       state.cliVerifying = false;
       state.cliAutoSubmittedSid = '';
       setAuthError('');
+      const boundSaveBtn = document.getElementById('btn-bound-save-slot');
+      if (boundSaveBtn) boundSaveBtn.style.display = 'none';
       document.getElementById('auth-bound-card').style.display = 'none';
       document.getElementById('auth-unbound-body').style.display = 'flex';
       document.getElementById('pkce-step-2-3').style.display = 'none';
@@ -7231,7 +7234,15 @@
             content: val, api_key: val, project_id: val
           })
         });
-        applyBoundCredentialResult(res, opts);
+        applyBoundCredentialResult(res, { ...opts, silent: true });
+        if (opts.autoSave !== false) {
+          const saved = await submitAddSlot({ autoSaved: true });
+          if (!saved) {
+            const boundSaveBtn = document.getElementById('btn-bound-save-slot');
+            if (boundSaveBtn) boundSaveBtn.style.display = 'inline-flex';
+          }
+          return saved;
+        }
         return true;
       } catch (err) {
         setAuthError(err.message);
@@ -7309,15 +7320,17 @@
       if (nameEl && !nameEl.value.trim() && snap?.email) {
         nameEl.value = snap.email;
       }
-      const autoSaveEl = document.getElementById('cli-auto-save');
-      if (autoSaveEl && autoSaveEl.checked && snap?.session_id && state.cliAutoSubmittedSid !== snap.session_id) {
-        state.cliAutoSubmittedSid = snap.session_id;
-        await submitAddSlot({ autoSaved: true });
-        return;
+      const sidKey = snap?.session_id || '__done__';
+      if (state.cliAutoSubmittedSid !== sidKey) {
+        state.cliAutoSubmittedSid = sidKey;
+        const saved = await submitAddSlot({ autoSaved: true });
+        if (saved) return;
       }
-      // 未勾选自动保存时，切换到已绑定成功卡片，提示校验成功并显示邮箱与模型发现入口
+      // 自动保存失败时展示已绑定成功卡片，保留重保存入口便于修正配置后重试
       document.getElementById('auth-unbound-body').style.display = 'none';
       document.getElementById('auth-bound-card').style.display = 'flex';
+      const boundSaveBtn = document.getElementById('btn-bound-save-slot');
+      if (boundSaveBtn) boundSaveBtn.style.display = 'inline-flex';
       const emailEl = document.getElementById('bound-email');
       emailEl.textContent = snap?.email || '授权校验成功';
       emailEl.style.display = 'inline';
@@ -7328,11 +7341,10 @@
         ? `隔离目录: <code>${esc(snap.home_dir)}</code>`
         : '';
       const noteEl = document.getElementById('bound-note');
-      noteEl.textContent = '授权校验成功，官方 CLI 凭据已写入隔离目录，可点击「保存并上线账号」或先「自动发现可用模型」';
-      noteEl.className = 'notice-bar ok';
+      noteEl.textContent = '授权校验成功，官方 CLI 凭据已写入隔离目录，请修正上方报错后点击「保存并上线账号」';
+      noteEl.className = 'notice-bar warn';
       noteEl.style.display = 'flex';
       updateSubmitSlotButtonLabel();
-      showFeedback(`授权校验成功${snap?.email ? `（${snap.email}）` : ''}，可自动发现模型并保存上线`, 'ok');
       void discoverLocal(false, true);
     }
 
@@ -7500,10 +7512,10 @@
           ? document.getElementById('auth-import-single')?.value.trim()
           : document.getElementById('auth-import-textarea')?.value.trim();
         if (importPane && importPane.style.display !== 'none' && pendingVal) {
-          const ok = await submitAuthImport({ silent: true });
+          const ok = await submitAuthImport({ silent: true, autoSave: false });
           if (!ok) {
             showFeedback('凭据格式有误，请修正后再创建账号', 'err');
-            return;
+            return false;
           }
         }
       }
@@ -7532,7 +7544,9 @@
         body.upstream_protocol = document.getElementById('add-upstream-protocol').value;
       }
       const btn = document.getElementById('btn-submit-slot');
-      btn.disabled = true;
+      const boundSaveBtn = document.getElementById('btn-bound-save-slot');
+      if (btn) btn.disabled = true;
+      if (boundSaveBtn) boundSaveBtn.disabled = true;
       try {
         const res = await apiJson('/api/slots', {
           method: 'POST',
@@ -7551,10 +7565,14 @@
         if (needSingleQuota) {
           void refreshSingleAccountQuota(createdSlotId);
         }
+        return true;
       } catch (err) {
+        if (engineType !== 'HTTP_PASSTHROUGH') setAuthError(`创建账号失败: ${err.message}`);
         showFeedback(`创建账号失败: ${err.message}`, 'err');
+        return false;
       } finally {
-        btn.disabled = false;
+        if (btn) btn.disabled = false;
+        if (boundSaveBtn) boundSaveBtn.disabled = false;
       }
     }
 
