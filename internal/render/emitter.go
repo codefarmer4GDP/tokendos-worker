@@ -198,6 +198,19 @@ func (e *Emitter) WriteKeepalive(minIdle time.Duration) error {
 	return e.writeRawSSE(": ping\n\n")
 }
 
+// WriteInternalComment 在流已开流后向网关写出单行 SSE 内部标记注释（如续跳标记），对客户端透明。
+func (e *Emitter) WriteInternalComment(comment string) error {
+	if comment == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.stream || !e.writtenSSE || e.finished || e.writer == nil {
+		return nil
+	}
+	return e.writeRawSSE(comment + "\n\n")
+}
+
 // Accept 消费单个 CanonicalEvent 并按协议写出流式或累积非流式状态
 func (e *Emitter) Accept(ev *edgepb.CanonicalEvent) error {
 	e.mu.Lock()

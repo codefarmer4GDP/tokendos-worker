@@ -1765,3 +1765,28 @@ func TestAntigravityACPToolsSessionDoesNotBorrowWarmNoToolsOrDetachToWarmPool(t 
 		t.Fatalf("expected ACP session gaining tools to cold-start a fresh 3rd ACP PID, got %d:\n%s", got, string(rec2))
 	}
 }
+
+func TestACPExecutorErrorDetectorBannerAndShortText(t *testing.T) {
+	// 1. 截获服务被停用横幅，确保首块不放行且 Finish() 转为错误消息
+	var det acpExecutorErrorDetector
+	for _, chunk := range []string{"\n⚠ ", "This service has been disabled", " in this account due to a violation of Terms of Service."} {
+		safe, isErr := det.Feed(chunk)
+		if safe != "" {
+			t.Fatalf("expected no leaked banner text, got %q (isErr=%v)", safe, isErr)
+		}
+	}
+	pending, errMsg, isErr := det.Finish()
+	if !isErr || pending != "" || !strings.Contains(errMsg, "This service has been disabled in this account") {
+		t.Fatalf("expected captured banner error on Finish(), got pending=%q errMsg=%q isErr=%v", pending, errMsg, isErr)
+	}
+
+	// 2. 极短但非错误文本（例如单个 "⚠"）在 Finish() 时必须正常刷出，不能被吞掉
+	var shortDet acpExecutorErrorDetector
+	if safe, isErr := shortDet.Feed("⚠"); safe != "" || isErr {
+		t.Fatalf("expected prefix hold for single warning char, got safe=%q isErr=%v", safe, isErr)
+	}
+	pending, errMsg, isErr = shortDet.Finish()
+	if isErr || errMsg != "" || pending != "⚠" {
+		t.Fatalf("expected pending short text flushed on Finish(), got pending=%q errMsg=%q isErr=%v", pending, errMsg, isErr)
+	}
+}

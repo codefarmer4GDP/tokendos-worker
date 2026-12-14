@@ -43,6 +43,13 @@ const (
 	acpExecutorErrPrefix2 = "⚠ agent executor error:"
 	acpExecutorErrPrefix3 = "\r\n⚠ agent executor error:"
 	acpExecutorErrPrefix4 = "agent executor error:"
+	acpBannerErrPrefix1   = "\n⚠ this service has been disabled"
+	acpBannerErrPrefix2   = "⚠ this service has been disabled"
+	acpBannerErrPrefix3   = "\r\n⚠ this service has been disabled"
+	acpBannerErrPrefix4   = "this service has been disabled in this account"
+	acpBannerErrPrefix5   = "\n⚠ your antigravity access has been suspended"
+	acpBannerErrPrefix6   = "⚠ your antigravity access has been suspended"
+	acpBannerErrPrefix7   = "\r\n⚠ your antigravity access has been suspended"
 )
 
 type acpContentBlock struct {
@@ -124,6 +131,13 @@ var acpExecutorErrPrefixes = []string{
 	acpExecutorErrPrefix2,
 	acpExecutorErrPrefix3,
 	acpExecutorErrPrefix4,
+	acpBannerErrPrefix1,
+	acpBannerErrPrefix2,
+	acpBannerErrPrefix3,
+	acpBannerErrPrefix4,
+	acpBannerErrPrefix5,
+	acpBannerErrPrefix6,
+	acpBannerErrPrefix7,
 }
 
 func (d *acpExecutorErrorDetector) Feed(chunk string) (safeText string, capturedErr bool) {
@@ -158,7 +172,7 @@ func (d *acpExecutorErrorDetector) Feed(chunk string) (safeText string, captured
 			break
 		}
 	}
-	if maybePrefix && len(cur) < 40 {
+	if maybePrefix && len(cur) < 64 {
 		return "", false
 	}
 

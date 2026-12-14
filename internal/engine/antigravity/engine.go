@@ -1940,6 +1940,14 @@ func (s *agySession) handleStdoutLine(line string) {
 
 		if su.StepType == "agent_response" && su.TextDelta != "" {
 			textOut := su.TextDelta
+			if round.acpErrDetector != nil {
+				var isCapturing bool
+				textOut, isCapturing = round.acpErrDetector.Feed(su.TextDelta)
+				if isCapturing || textOut == "" {
+					round.mu.Unlock()
+					return
+				}
+			}
 			var hitStop bool
 			if round.stopFilter.HasStops() {
 				textOut, _, hitStop = round.stopFilter.Feed(textOut)
@@ -2000,9 +2008,18 @@ func (s *agySession) handleStdoutLine(line string) {
 			round.debounceTimer = nil
 		}
 
+		var pendingText, capturedErr string
+		var isCapturedErr bool
+		if round.acpErrDetector != nil {
+			pendingText, capturedErr, isCapturedErr = round.acpErrDetector.Finish()
+		}
+
 		statusUpper := strings.ToUpper(strings.TrimSpace(res.Status))
-		if (statusUpper != "" && statusUpper != "SUCCESS" && statusUpper != "DONE" && statusUpper != "OK") || strings.TrimSpace(res.Error) != "" {
-			errMsg := strings.TrimSpace(res.Error)
+		if isCapturedErr || (statusUpper != "" && statusUpper != "SUCCESS" && statusUpper != "DONE" && statusUpper != "OK") || strings.TrimSpace(res.Error) != "" {
+			errMsg := strings.TrimSpace(capturedErr)
+			if errMsg == "" {
+				errMsg = strings.TrimSpace(res.Error)
+			}
 			if errMsg == "" {
 				errMsg = strings.TrimSpace(res.Response)
 			}
@@ -2049,6 +2066,21 @@ func (s *agySession) handleStdoutLine(line string) {
 			default:
 			}
 			return
+		}
+
+		if pendingText != "" {
+			textOut := pendingText
+			if round.stopFilter.HasStops() {
+				textOut, _, _ = round.stopFilter.Feed(textOut)
+			}
+			if textOut != "" {
+				_ = round.emit(&edgepb.CanonicalEvent{
+					RequestID: round.requestID,
+					Seq:       round.nextSeqLocked(),
+					EventType: edgepb.EventTextDelta,
+					Text:      textOut,
+				})
+			}
 		}
 
 		if rem := round.stopFilter.Flush(); rem != "" {
@@ -2553,15 +2585,16 @@ func (e *Engine) Infer(ctx context.Context, req *edgepb.CanonicalRequest, emit e
 	}
 
 	round := &agyRound{
-		sess:         sess,
-		requestID:    req.RequestID,
-		model:        req.Model,
-		emit:         emit,
-		stopFilter:   engine.NewStopSequenceFilter(stopSeqs),
-		usageWait:    e.toolUsageWaitSnapshot(),
-		usageReadyCh: make(chan struct{}),
-		abortCh:      make(chan struct{}),
-		doneCh:       make(chan error, 1),
+		sess:           sess,
+		requestID:      req.RequestID,
+		model:          req.Model,
+		emit:           emit,
+		stopFilter:     engine.NewStopSequenceFilter(stopSeqs),
+		acpErrDetector: &acpExecutorErrorDetector{},
+		usageWait:      e.toolUsageWaitSnapshot(),
+		usageReadyCh:   make(chan struct{}),
+		abortCh:        make(chan struct{}),
+		doneCh:         make(chan error, 1),
 	}
 
 	// Case A: 命中挂起中的虚拟 MCP 工具回填 (tool_resume)

@@ -94,6 +94,7 @@ func classifyAuthFailure(lower string) (int, bool) {
 		"access suspended", "access has been suspended",
 		"has been suspended",
 		"terms of service violation", "tos violation",
+		"violation of terms of service", "service has been disabled in this account",
 	}
 	for _, tok := range suspendedTokens {
 		if strings.Contains(lower, tok) {

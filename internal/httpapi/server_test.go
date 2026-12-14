@@ -525,3 +525,104 @@ func TestHTTPAPIShortCircuitSetsHeaderAndZeroUsage(t *testing.T) {
 
 func boolPtr(v bool) *bool { return &v }
 func strPtr(s string) *string { return &s }
+
+func TestHTTPAPIStreamZeroUsageContinuationSignaling(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "accounts.yaml")
+
+	cfg := &config.WorkerConfig{
+		WorkerID: "w-http-cont",
+		Slots: []config.SlotConfig{
+			{
+				SlotID:     "agy-slot-1",
+				EngineType: config.EngineAntigravityCLI,
+				Models:     []string{"gemini-4-hydrogen-high"},
+				Enabled:    true,
+			},
+		},
+	}
+
+	var emitTextBeforeTool bool
+	pool := dispatch.New(cfg, cfgPath, func(slot config.SlotConfig) engine.Engine {
+		return &fakeEngine{
+			slot: slot,
+			inferFn: func(ctx context.Context, req *edgepb.CanonicalRequest, emit engine.EventEmitter) error {
+				if emitTextBeforeTool {
+					if err := emit(&edgepb.CanonicalEvent{
+						RequestID: req.RequestID,
+						Seq:       1,
+						EventType: edgepb.EventTextDelta,
+						Text:      "working",
+					}); err != nil {
+						return err
+					}
+				}
+				if err := emit(&edgepb.CanonicalEvent{
+					RequestID:             req.RequestID,
+					Seq:                   2,
+					EventType:             edgepb.EventToolCallStart,
+					CallID:                "call_1",
+					ToolName:              "bash",
+					ZeroUsageContinuation: true,
+				}); err != nil {
+					return err
+				}
+				return emit(&edgepb.CanonicalEvent{
+					RequestID:  req.RequestID,
+					Seq:        3,
+					EventType:  edgepb.EventFinish,
+					StopReason: "tool_use",
+					Usage: &edgepb.UsageReceipt{
+						UsageAvailable:        false,
+						ZeroUsageContinuation: true,
+					},
+				})
+			},
+		}
+	})
+	keyRes, err := pool.CreateAPIKey(dispatch.CreateAPIKeyRequest{Name: "cont-key", RPM: 20})
+	if err != nil {
+		t.Fatalf("CreateAPIKey failed: %v", err)
+	}
+	srv := NewServer(pool)
+	defer srv.Close()
+	if err := srv.Reconcile(pool.GetInferenceConfig()); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	sendReq := func() (*http.Response, string) {
+		payload, _ := json.Marshal(map[string]any{
+			"model":      "gemini-4-hydrogen-high",
+			"stream":     true,
+			"max_tokens": 64,
+			"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/messages", bytes.NewReader(payload))
+		req.Header.Set("x-api-key", keyRes.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("stream request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	// Case 1: ZeroUsageContinuation 出现在首帧之前 -> 写入 HTTP 响应头 X-TokenDos-Tool-Continuation: 1
+	emitTextBeforeTool = false
+	resp1, body1 := sendReq()
+	if resp1.StatusCode != http.StatusOK || resp1.Header.Get("X-TokenDos-Tool-Continuation") != "1" {
+		t.Fatalf("expected X-TokenDos-Tool-Continuation=1 header, got status=%d header=%q body=%s",
+			resp1.StatusCode, resp1.Header.Get("X-TokenDos-Tool-Continuation"), body1)
+	}
+
+	// Case 2: 已有文本帧开流后才出现 ZeroUsageContinuation -> 写入内部 SSE 注释标记
+	emitTextBeforeTool = true
+	resp2, body2 := sendReq()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(body2, ": x-tokendos-tool-continuation: 1\n\n") {
+		t.Fatalf("expected SSE continuation comment after stream started, got status=%d body=%s", resp2.StatusCode, body2)
+	}
+}

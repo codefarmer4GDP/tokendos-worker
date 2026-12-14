@@ -357,6 +357,7 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 		defer cancelInfer()
 
 		var zeroUsageContinuation bool
+		var continuationSignaled bool
 		var shortCircuit bool
 		emitter := render.NewEmitter(
 			ingressProto,
@@ -554,6 +555,14 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 		inferErr := s.pool.Infer(traceCtx, req, filter, func(ev *edgepb.CanonicalEvent) error {
 			if ev != nil && (ev.ZeroUsageContinuation || (ev.Usage != nil && ev.Usage.ZeroUsageContinuation)) {
 				zeroUsageContinuation = true
+				if req.Stream && !continuationSignaled {
+					continuationSignaled = true
+					if emitter.HasWrittenSSE() {
+						_ = emitter.WriteInternalComment(": x-tokendos-tool-continuation: 1")
+					} else {
+						w.Header().Set("X-TokenDos-Tool-Continuation", "1")
+					}
+				}
 			}
 			if ev != nil && firstOutputAt.IsZero() &&
 				(ev.EventType == edgepb.EventTextDelta || ev.EventType == edgepb.EventThinkingDelta || ev.EventType == edgepb.EventToolCallStart) {

@@ -382,6 +382,12 @@ func TestClassifyCLIErrorAntigravityQuotaAndSuspension(t *testing.T) {
 	if httpSt != 403 || rateLim || quotaExh || !authFail {
 		t.Fatalf("expected 403 authFailed for suspended account, got status=%d rateLim=%v quota=%v auth=%v", httpSt, rateLim, quotaExh, authFail)
 	}
+
+	// 3. ACP 服务停用横幅 -> 同样归类为 403 authFailed
+	httpSt, rateLim, _, quotaExh, authFail = ClassifyCLIError("This service has been disabled in this account due to a violation of Terms of Service.")
+	if httpSt != 403 || rateLim || quotaExh || !authFail {
+		t.Fatalf("expected 403 authFailed for service disabled banner, got status=%d rateLim=%v quota=%v auth=%v", httpSt, rateLim, quotaExh, authFail)
+	}
 }
 
 func TestScrubAntigravitySystemIdentity(t *testing.T) {
