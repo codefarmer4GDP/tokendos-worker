@@ -543,7 +543,9 @@ type parsedAgyRTInput struct {
 	TokenType    string
 	AuthMethod   string
 	IDToken      string
+	IDTokenEmail string
 	Email        string
+	Unified      bool
 	Expiry       time.Time
 }
 
@@ -558,8 +560,12 @@ func importAntigravityRefreshToken(slotID, homeDir, rawInput string) (AuthCreden
 		return AuthCredentialResult{}, err
 	}
 
-	// 1. 仅写入官方 agy CLI 读取的 antigravity-oauth-token，不发起任何外部 OAuth HTTP 请求
-	if err := WriteAgyTokenFileWithIDToken(homeDir, parsed.AccessToken, parsed.RefreshToken, parsed.TokenType, parsed.Expiry, parsed.AuthMethod, parsed.IDToken); err != nil {
+	// 1. 仅写入官方 agy CLI 读取的 antigravity-oauth-token(-unified)，不发起任何外部 OAuth HTTP 请求
+	idEmail := parsed.IDTokenEmail
+	if idEmail == "" {
+		idEmail = parsed.Email
+	}
+	if err := WriteAgyTokenFileWithMeta(homeDir, parsed.AccessToken, parsed.RefreshToken, parsed.TokenType, parsed.Expiry, parsed.AuthMethod, parsed.IDToken, idEmail, parsed.Unified); err != nil {
 		return AuthCredentialResult{}, err
 	}
 
@@ -607,7 +613,7 @@ func importAntigravityRefreshToken(slotID, homeDir, rawInput string) (AuthCreden
 		Email:          parsed.Email,
 		PlanType:       "consumer_rt",
 		ExpiresAt:      expiresAt,
-		CredentialPath: AgyTokenFilePath(homeDir),
+		CredentialPath: ActiveAgyTokenFilePath(homeDir),
 		Note:           AntigravityKeyringNote,
 	}, nil
 }
@@ -669,8 +675,14 @@ func parseAntigravityRefreshTokenInput(rawInput string) (parsedAgyRTInput, error
 			if out.IDToken == "" {
 				out.IDToken = firstString(m, "id_token", "idToken")
 			}
+			if out.IDTokenEmail == "" {
+				out.IDTokenEmail = firstString(m, "id_token_email", "idTokenEmail")
+			}
 			if out.Email == "" {
-				out.Email = firstString(m, "email")
+				out.Email = firstString(m, "email", "id_token_email", "idTokenEmail", "user_email", "userEmail")
+			}
+			if u, ok := m["unified"].(bool); ok && u {
+				out.Unified = true
 			}
 			if out.Expiry.IsZero() {
 				out.Expiry = parseExpiryValue(m["expiry"])

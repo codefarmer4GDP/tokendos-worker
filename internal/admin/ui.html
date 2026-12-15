@@ -7394,13 +7394,16 @@
       if (snap.auth_error) {
         state.cliVerifying = false;
         setAuthError(snap.auth_error);
-      } else if (st !== 'running') {
+      } else if (snap.needs_input || st !== 'running') {
         state.cliVerifying = false;
       }
       document.getElementById('cli-session-box').style.display = 'flex';
       const statusEl = document.getElementById('cli-status-line');
       if (st === 'running') {
-        if (state.cliVerifying) {
+        if (snap.needs_input) {
+          statusEl.className = 'notice-bar warn';
+          statusEl.textContent = snap.input_prompt || '请按下方 CLI 提示输入选项（如计划序号）并点击发送';
+        } else if (state.cliVerifying) {
           statusEl.className = 'notice-bar';
           statusEl.textContent = '授权码已发送，正在等待官方 CLI 校验并写入凭据…';
         } else if (snap.oauth_url && provider === 'antigravity') {
@@ -7780,12 +7783,14 @@
       if (snap.auth_error) {
         state.editCliVerifying = false;
         setEditCLIError(snap.auth_error);
-      } else if (st !== 'running') {
+      } else if (snap.needs_input || st !== 'running') {
         state.editCliVerifying = false;
       }
       document.getElementById('edit-cli-session-box').style.display = 'flex';
       let runningHint = '正在启动 CLI 登录会话并获取授权链接…';
-      if (state.editCliVerifying) {
+      if (snap.needs_input) {
+        runningHint = snap.input_prompt || '请按下方 CLI 提示输入选项（如计划序号）并发送';
+      } else if (state.editCliVerifying) {
         runningHint = '授权码已发送，正在等待官方 CLI 校验并写入新凭据…';
       } else if (snap.oauth_url) {
         if (provider === 'codex') {

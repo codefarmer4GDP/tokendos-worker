@@ -72,7 +72,23 @@ func BuildSlotEnv(opts SlotEnvOptions) []string {
 	case "claude", "anthropic", "claude_cli":
 		addStrip("CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 	case "antigravity", "agy", "antigravity_cli":
-		addStrip("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "GOOGLE_CLOUD_QUOTA_PROJECT")
+		addStrip("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "GOOGLE_CLOUD_QUOTA_PROJECT", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+	}
+
+	hasOverrideKey := func(target string) bool {
+		for _, kv := range opts.Overrides {
+			if idx := strings.IndexByte(kv, '='); idx > 0 {
+				k := strings.TrimSpace(kv[:idx])
+				if runtime.GOOS == "windows" {
+					if strings.EqualFold(k, target) {
+						return true
+					}
+				} else if k == target {
+					return true
+				}
+			}
+		}
+		return false
 	}
 
 	for _, kv := range opts.Overrides {
@@ -118,6 +134,12 @@ func BuildSlotEnv(opts SlotEnvOptions) []string {
 			continue
 		}
 		env = append(env, kv)
+	}
+	if isolatedHome && !hasOverrideKey("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") {
+		switch strings.ToLower(strings.TrimSpace(opts.Provider)) {
+		case "antigravity", "agy", "antigravity_cli":
+			env = append(env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
+		}
 	}
 	return env
 }

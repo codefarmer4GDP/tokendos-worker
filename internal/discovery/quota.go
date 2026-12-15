@@ -793,6 +793,9 @@ func fetchAntigravityQuotaViaCLI(ctx context.Context, dirs []string, slot config
 		overrides = append(overrides, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	}
 	overrides = append(overrides, "NO_COLOR=1")
+	if cred.HasCLIAuth {
+		overrides = append(overrides, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
+	}
 	if cred.ADCEnabled {
 		overrides = append(overrides, "AGY_ADC_AUTH=true")
 		if strings.TrimSpace(cred.ProjectID) != "" {

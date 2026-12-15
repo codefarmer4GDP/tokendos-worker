@@ -338,3 +338,50 @@ func TestDiscoverHTTPPassthroughOpenAIAndAnthropic(t *testing.T) {
 		t.Fatalf("unexpected Anthropic passthrough models: %+v", res2)
 	}
 }
+
+func TestLoadAntigravityUnifiedTokenEmailAndForceFileEnv(t *testing.T) {
+	home := t.TempDir()
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "antigravity-oauth-token-unified"), []byte(`{
+		"token": {"access_token": "ya29.u", "refresh_token": "1//rt-u", "token_type": "Bearer"},
+		"auth_method": "consumer",
+		"id_token_email": "unified-model@gmail.com",
+		"unified": true
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "antigravity-oauth-token-unified-session"), []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cred, ok := loadAntigravityCred([]string{home})
+	if !ok || !cred.HasCLIAuth || cred.Email != "unified-model@gmail.com" {
+		t.Fatalf("expected unified cred with id_token_email, got ok=%v cred=%+v", ok, cred)
+	}
+
+	envCapture := filepath.Join(t.TempDir(), "force-file.txt")
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy-unified.sh")
+	script := "#!/bin/sh\n" +
+		"printf '%s' \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" > '" + envCapture + "'\n" +
+		"printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n"
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService()
+	res, err := svc.Discover(context.Background(), DiscoverModelsRequest{
+		EngineType: config.EngineAntigravityCLI,
+		HomeDir:    home,
+		CLIBinary:  mockAgy,
+	})
+	if err != nil || res.Source != "live" || len(res.Models) != 1 {
+		t.Fatalf("expected live unified model discovery, err=%v res=%+v", err, res)
+	}
+	gotEnv, _ := os.ReadFile(envCapture)
+	if string(gotEnv) != "true" {
+		t.Fatalf("expected AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true, got %q", string(gotEnv))
+	}
+}
+

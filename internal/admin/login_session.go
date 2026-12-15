@@ -149,16 +149,18 @@ type LoginStartRequest struct {
 
 // LoginSessionSnapshot OAuth 登录会话状态快照
 type LoginSessionSnapshot struct {
-	SessionID string `json:"session_id"`
-	Provider  string `json:"provider"`
-	SlotID    string `json:"slot_id"`
-	HomeDir   string `json:"home_dir"`
-	Status    string `json:"status"` // RUNNING | SUCCEEDED | FAILED | CANCELED
-	OAuthURL  string `json:"oauth_url"`
-	Output    string `json:"output"`
-	Email     string `json:"email,omitempty"`
-	Error     string `json:"error,omitempty"`
-	AuthError string `json:"auth_error,omitempty"`
+	SessionID   string `json:"session_id"`
+	Provider    string `json:"provider"`
+	SlotID      string `json:"slot_id"`
+	HomeDir     string `json:"home_dir"`
+	Status      string `json:"status"` // RUNNING | SUCCEEDED | FAILED | CANCELED
+	OAuthURL    string `json:"oauth_url"`
+	Output      string `json:"output"`
+	Email       string `json:"email,omitempty"`
+	Error       string `json:"error,omitempty"`
+	AuthError   string `json:"auth_error,omitempty"`
+	NeedsInput  bool   `json:"needs_input,omitempty"`
+	InputPrompt string `json:"input_prompt,omitempty"`
 }
 
 type loginSession struct {
@@ -173,10 +175,13 @@ type loginSession struct {
 	outputBuf        strings.Builder
 	errMsg           string
 	authErr          string
+	needsInput       bool
+	inputPrompt      string
 	cmd              *exec.Cmd
 	stdin            io.WriteCloser
 	ptyMaster        *os.File
 	isPTY            bool
+	agyLoginSubcmd   bool
 	autoSelectOnce   sync.Once
 	autoExitOnce     sync.Once
 	tokenWatchOnce   sync.Once
@@ -190,21 +195,57 @@ type loginSession struct {
 	readyOnce        sync.Once
 }
 
-func readAgyTokenSignature(homeDir string) string {
-	tokenPath := tdauth.AgyTokenFilePath(homeDir)
-	if tokenPath == "" {
-		return ""
+var agyLoginSubcmdCache sync.Map // key: resolvedPath|mtime|size -> bool
+
+func supportsAgyLoginNoBrowser(bin string) bool {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" || strings.HasSuffix(strings.ToLower(trimmed), ".sh") {
+		return false
 	}
-	info, err := os.Stat(tokenPath)
+	resolved, err := exec.LookPath(trimmed)
 	if err != nil {
-		return ""
+		if info, serr := os.Stat(trimmed); serr == nil && !info.IsDir() {
+			resolved = trimmed
+		} else {
+			return false
+		}
 	}
-	raw, err := os.ReadFile(tokenPath)
-	if err != nil || !tdauth.HasAgyRefreshToken(raw) {
-		return ""
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() {
+		return false
 	}
-	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("%d:%s", info.ModTime().UnixNano(), hex.EncodeToString(sum[:8]))
+	cacheKey := fmt.Sprintf("%s|%d|%d", resolved, info.ModTime().UnixNano(), info.Size())
+	if v, ok := agyLoginSubcmdCache.Load(cacheKey); ok {
+		b, _ := v.(bool)
+		return b
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, resolved, "login", "--help")
+	cmd.Stdin = nil
+	out, runErr := cmd.CombinedOutput()
+	supported := runErr == nil && strings.Contains(string(out), "--no-browser")
+	agyLoginSubcmdCache.Store(cacheKey, supported)
+	return supported
+}
+
+func readAgyTokenSignature(homeDir string) string {
+	for _, tokenPath := range tdauth.AgyTokenFilePaths(homeDir) {
+		if tokenPath == "" {
+			continue
+		}
+		info, err := os.Stat(tokenPath)
+		if err != nil || info.IsDir() || info.Size() == 0 {
+			continue
+		}
+		raw, err := os.ReadFile(tokenPath)
+		if err != nil || !tdauth.HasAgyRefreshToken(raw) {
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		return fmt.Sprintf("%s:%d:%s", filepath.Base(tokenPath), info.ModTime().UnixNano(), hex.EncodeToString(sum[:8]))
+	}
+	return ""
 }
 
 func (ls *loginSession) markReady() {
@@ -332,8 +373,8 @@ func (ls *loginSession) Write(p []byte) (int, error) {
 		ls.markReady()
 	}
 
-	if ls.isPTY && ls.provider == "antigravity" {
-		if ls.oauthURL == "" && (strings.Contains(merged, "Select login method") || strings.Contains(merged, "Google OAuth")) {
+	if ls.provider == "antigravity" && (ls.isPTY || ls.agyLoginSubcmd) {
+		if ls.isPTY && ls.oauthURL == "" && (strings.Contains(merged, "Select login method") || strings.Contains(merged, "Google OAuth")) {
 			triggerAutoSelect = true
 		}
 		if ls.inputSubmitted && ls.status == "RUNNING" {
@@ -354,7 +395,12 @@ func (ls *loginSession) Write(p []byte) (int, error) {
 				strings.Contains(afterLower, "error exchanging") ||
 				strings.Contains(afterLower, "authentication failed") ||
 				strings.Contains(afterLower, "try again") ||
-				strings.Contains(afterLower, "failed to sign in")
+				strings.Contains(afterLower, "failed to sign in") ||
+				strings.Contains(afterLower, "invalid authorization code") ||
+				strings.Contains(afterLower, "oauth2:")
+			needsPlanInput := strings.Contains(afterLower, "enter plan number") ||
+				strings.Contains(afterLower, "select a plan")
+			invalidSelection := strings.Contains(afterLower, "invalid selection")
 			hasReadySignal := strings.Contains(afterLower, "welcome to antigravity cli") ||
 				strings.Contains(afterLower, "choose your color scheme") ||
 				strings.Contains(afterLower, "terms of service") ||
@@ -363,15 +409,40 @@ func (ls *loginSession) Write(p []byte) (int, error) {
 				strings.Contains(afterLower, "ask anything") ||
 				strings.Contains(afterLower, "type a message") ||
 				strings.Contains(afterLower, "signed in") ||
+				strings.Contains(afterLower, "successfully authenticated") ||
+				strings.Contains(afterLower, "already authenticated as") ||
 				strings.Contains(afterLower, "logged in") ||
 				strings.Contains(afterLower, "shortcuts")
 			if hasErr {
 				ls.authErr = "授权码校验失败，请检查授权码是否完整或已过期后重试"
-			} else if hasReadySignal {
+				ls.needsInput = false
+				ls.inputPrompt = ""
+			} else if ls.agyLoginSubcmd {
+				// agy login --no-browser 会在完成 CommitUnifiedPlan 后自行退出，绝不提前强杀子进程
+				if invalidSelection {
+					ls.needsInput = true
+					ls.inputPrompt = "计划序号无效，请重新输入下方列表中的数字序号（如 1）"
+				} else if needsPlanInput && !hasReadySignal {
+					ls.needsInput = true
+					ls.inputPrompt = "检测到多个可用订阅计划，请查看下方列表并输入计划序号（如 1）后发送"
+				} else if hasReadySignal {
+					ls.authErr = ""
+					ls.needsInput = false
+					ls.inputPrompt = ""
+					ls.loginVerified = true
+				}
+			} else if hasReadySignal && !needsPlanInput {
 				ls.authErr = ""
+				ls.needsInput = false
+				ls.inputPrompt = ""
 				ls.loginVerified = true
 				triggerAutoExit = true
+			} else if needsPlanInput && !hasReadySignal {
+				ls.needsInput = true
+				ls.inputPrompt = "检测到订阅计划选择界面，请按提示完成选择"
 			}
+		} else if ls.agyLoginSubcmd && ls.status == "RUNNING" && strings.Contains(strings.ToLower(merged), "already authenticated as ") {
+			ls.loginVerified = true
 		}
 	}
 	ls.mu.Unlock()
@@ -402,15 +473,17 @@ func (ls *loginSession) snapshot() LoginSessionSnapshot {
 	ls.mu.RLock()
 	defer ls.mu.RUnlock()
 	return LoginSessionSnapshot{
-		SessionID: ls.sessionID,
-		Provider:  ls.provider,
-		SlotID:    ls.slotID,
-		HomeDir:   ls.homeDir,
-		Status:    ls.status,
-		OAuthURL:  ls.oauthURL,
-		Output:    ls.outputBuf.String(),
-		Error:     ls.errMsg,
-		AuthError: ls.authErr,
+		SessionID:   ls.sessionID,
+		Provider:    ls.provider,
+		SlotID:      ls.slotID,
+		HomeDir:     ls.homeDir,
+		Status:      ls.status,
+		OAuthURL:    ls.oauthURL,
+		Output:      ls.outputBuf.String(),
+		Error:       ls.errMsg,
+		AuthError:   ls.authErr,
+		NeedsInput:  ls.needsInput,
+		InputPrompt: ls.inputPrompt,
 	}
 }
 
@@ -519,6 +592,7 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 	resolvedBin, extraPathDir, _, _ := tdruntime.ResolveBinary(provider, req.CLIBinary)
 	bin := resolvedBin
 	useDeviceAuth := req.DeviceAuth || strings.EqualFold(strings.TrimSpace(req.Method), "device_auth")
+	useAgyLoginSubcmd := false
 	var cmdArgs []string
 	switch provider {
 	case "codex":
@@ -531,8 +605,14 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 		// 官方 Claude Code CLI 登录子命令为 claude auth login
 		cmdArgs = []string{"auth", "login"}
 	case "antigravity":
-		// agy 空参启动并配合 SSH_CONNECTION 触发 Remote SSH 文本授权 URL 与授权码回填流
-		cmdArgs = nil
+		// agy >= 1.5.28 支持纯文本 `agy login --no-browser`（可完整执行 unified OAuth + plan commit 并自动退出）；
+		// 旧版 agy 回退为空参 PTY + SSH_CONNECTION 触发 Remote SSH 交互登录流。
+		if overrideBin == "" && supportsAgyLoginNoBrowser(bin) {
+			useAgyLoginSubcmd = true
+			cmdArgs = []string{"login", "--no-browser"}
+		} else {
+			cmdArgs = nil
+		}
 	}
 
 	if overrideBin != "" {
@@ -560,10 +640,17 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 		}
 	case "antigravity":
 		_ = os.MkdirAll(filepath.Join(targetHome, ".gemini", "antigravity-cli"), 0o700)
+		if _, exists := os.LookupEnv("AGY_CLI_DISABLE_AUTO_UPDATE"); !exists {
+			envOverrides = append(envOverrides, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+		}
 		envOverrides = append(envOverrides,
+			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true",
 			"SSH_CONNECTION=127.0.0.1 12345 127.0.0.1 22",
 			"TERM=xterm-256color",
 		)
+		if useAgyLoginSubcmd {
+			envOverrides = append(envOverrides, "NO_COLOR=1")
+		}
 	}
 	env := tdruntime.BuildSlotEnv(tdruntime.SlotEnvOptions{
 		ExtraPathDir: extraPathDir,
@@ -580,18 +667,19 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 
 	sessID := fmt.Sprintf("login-%d-%d", time.Now().UnixMilli(), m.seq.Add(1))
 	sess := &loginSession{
-		sessionID:    sessID,
-		provider:     provider,
-		slotID:       slotID,
-		homeDir:      targetHome,
-		status:       "RUNNING",
-		cmd:          cmd,
-		procExitedCh: make(chan struct{}),
-		cancel:       cancel,
-		readyCh:      make(chan struct{}),
+		sessionID:      sessID,
+		provider:       provider,
+		slotID:         slotID,
+		homeDir:        targetHome,
+		status:         "RUNNING",
+		cmd:            cmd,
+		agyLoginSubcmd: useAgyLoginSubcmd,
+		procExitedCh:   make(chan struct{}),
+		cancel:         cancel,
+		readyCh:        make(chan struct{}),
 	}
 
-	usePTY := provider == "antigravity" && overrideBin == ""
+	usePTY := provider == "antigravity" && overrideBin == "" && !useAgyLoginSubcmd
 	var ptySlave *os.File
 	var pipeStdin io.WriteCloser
 	var ptyReadDone chan struct{}
@@ -746,9 +834,9 @@ func (m *LoginSessionManager) Start(req LoginStartRequest) (LoginSessionSnapshot
 		sess.markReady()
 	}()
 
-	// agy PTY 模式放宽首次等待上限至 3s，以便尽快拿到 Google OAuth 链接
+	// agy 登录模式放宽首次等待上限至 3s，以便尽快拿到 Google OAuth 链接
 	waitReady := 150 * time.Millisecond
-	if sess.isPTY && provider == "antigravity" {
+	if provider == "antigravity" && (sess.isPTY || sess.agyLoginSubcmd) {
 		waitReady = 3 * time.Second
 	}
 	select {
@@ -783,9 +871,11 @@ func (m *LoginSessionManager) SendInput(sessionID, input string) (LoginSessionSn
 	isPTY := sess.isPTY
 	provider := sess.provider
 	homeDir := sess.homeDir
-	if isPTY {
+	if isPTY || provider == "antigravity" {
 		sess.inputSubmitted = true
 		sess.authErr = ""
+		sess.needsInput = false
+		sess.inputPrompt = ""
 		sess.afterInputBuf.Reset()
 		if provider == "antigravity" {
 			sess.preInputTokenSig = readAgyTokenSignature(homeDir)

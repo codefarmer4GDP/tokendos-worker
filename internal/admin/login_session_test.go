@@ -270,3 +270,53 @@ done
 	cur, _ := mgr.Get(snap.SessionID)
 	t.Fatalf("expected token watcher to mark session SUCCEEDED, still %s (output=%q)", cur.Status, cur.Output)
 }
+
+func TestLoginSessionAgyLoginNoBrowserPlanPromptAndUnifiedToken(t *testing.T) {
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "agy-unified-login")
+
+	// 1. readAgyTokenSignature 识别 antigravity-oauth-token-unified
+	agyDir := filepath.Join(slotHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "antigravity-oauth-token-unified"), []byte(`{"token":{"refresh_token":"1//rt-uni"},"id_token_email":"u@gmail.com","unified":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "antigravity-oauth-token-unified-session"), []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if sig := readAgyTokenSignature(slotHome); !strings.HasPrefix(sig, "antigravity-oauth-token-unified:") {
+		t.Fatalf("expected unified token signature, got %q", sig)
+	}
+
+	// 2. agy login --no-browser 输出与多计划交互提示解析（不提前误杀子进程）
+	sess := &loginSession{
+		provider:       "antigravity",
+		status:         "RUNNING",
+		agyLoginSubcmd: true,
+		readyCh:        make(chan struct{}),
+	}
+	_, _ = sess.Write([]byte("Open this URL in a browser to sign in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=test&state=uni\n\nPaste the authorization code (or full callback URL) and press Enter:\n"))
+	snapURL := sess.snapshot()
+	if snapURL.OAuthURL != "https://accounts.google.com/o/oauth2/auth?client_id=test&state=uni" {
+		t.Fatalf("unexpected oauth url: %q", snapURL.OAuthURL)
+	}
+
+	sess.mu.Lock()
+	sess.inputSubmitted = true
+	sess.mu.Unlock()
+
+	_, _ = sess.Write([]byte("Select a plan for u@gmail.com:\n  1. Personal\n  2. Business\nEnter plan number (1-2, or q to cancel): "))
+	snapPlan := sess.snapshot()
+	if !snapPlan.NeedsInput || snapPlan.InputPrompt == "" || sess.loginVerified {
+		t.Fatalf("expected NeedsInput=true and loginVerified=false during plan prompt, got %+v verified=%v", snapPlan, sess.loginVerified)
+	}
+
+	_, _ = sess.Write([]byte("Signed in as u@gmail.com (Personal).\n"))
+	snapDone := sess.snapshot()
+	if snapDone.NeedsInput || snapDone.AuthError != "" || !sess.loginVerified {
+		t.Fatalf("expected NeedsInput cleared and loginVerified=true after Signed in, got %+v verified=%v", snapDone, sess.loginVerified)
+	}
+}
+

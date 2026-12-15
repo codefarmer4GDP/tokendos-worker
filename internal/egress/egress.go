@@ -556,7 +556,7 @@ func RunDoctor(ctx context.Context, cfg *config.WorkerConfig, probeURL string) (
 			}
 			item.CredentialsFound = checkCredentialsExist(slot.HomeDir, config.EngineAntigravityCLI)
 			if !item.CredentialsFound {
-				item.Warnings = append(item.Warnings, "未检测到 Antigravity 登录凭据 (.gemini/antigravity-cli/antigravity-oauth-token、settings.json 或 oauth_credentials.json)")
+				item.Warnings = append(item.Warnings, "未检测到 Antigravity 登录凭据 (.gemini/antigravity-cli/antigravity-oauth-token(-unified)、settings.json 或 oauth_credentials.json)")
 			}
 
 		case config.EngineHTTPPassthrough:

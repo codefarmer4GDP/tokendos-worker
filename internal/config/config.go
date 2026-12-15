@@ -678,6 +678,7 @@ func DiscoverLocalAccounts(baseHome ...string) ([]DiscoveredAccount, error) {
 	agyDataDir := filepath.Join(home, ".gemini", "antigravity")
 	var agyFiles []string
 	for _, rel := range []string{
+		filepath.Join(agyCliDir, "antigravity-oauth-token-unified"),
 		filepath.Join(agyCliDir, "antigravity-oauth-token"),
 		filepath.Join(agyCliDir, "settings.json"),
 		filepath.Join(agyCliDir, "oauth_credentials.json"),

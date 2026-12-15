@@ -73,6 +73,9 @@ func TestBuildSlotEnvIsolationAndNoDuplicates(t *testing.T) {
 	if proxyMap["HTTPS_PROXY"] != "http://127.0.0.1:18888" || proxyMap["GEMINI_API_KEY"] != "AIzaSlotKey" {
 		t.Fatalf("unexpected proxyEnv values: HTTPS_PROXY=%q GEMINI_API_KEY=%q", proxyMap["HTTPS_PROXY"], proxyMap["GEMINI_API_KEY"])
 	}
+	if proxyMap["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] != "true" {
+		t.Fatalf("expected AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true for isolated antigravity slot, got %q", proxyMap["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"])
+	}
 }
 
 func envListToMap(env []string) map[string]string {

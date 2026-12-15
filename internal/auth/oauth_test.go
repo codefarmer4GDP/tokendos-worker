@@ -565,3 +565,53 @@ func TestImportAntigravityTokenJSONPreservesIDTokenAndExtractsEmail(t *testing.T
 	}
 }
 
+func TestImportAntigravityUnifiedTokenAndFingerprint(t *testing.T) {
+	mgr := NewManager()
+	home := filepath.Join(t.TempDir(), "agy-unified")
+	rawJSON, _ := json.Marshal(map[string]any{
+		"token": map[string]any{
+			"access_token":  "ya29.unified",
+			"refresh_token": "1//0g_unified_rt",
+			"token_type":    "Bearer",
+			"expiry":        "2029-12-01T00:00:00Z",
+		},
+		"auth_method":    "consumer",
+		"id_token_email": "unified-user@gmail.com",
+		"unified":        true,
+	})
+
+	res, err := mgr.ImportCredential(context.Background(), AuthImportRequest{
+		Provider: ProviderAntigravity,
+		Method:   "refresh_token",
+		SlotID:   "agy-unified-1",
+		HomeDir:  home,
+		Content:  string(rawJSON),
+	})
+	if err != nil {
+		t.Fatalf("ImportCredential unified failed: %v", err)
+	}
+	if res.Email != "unified-user@gmail.com" {
+		t.Fatalf("expected email extracted from id_token_email, got %+v", res)
+	}
+	if res.CredentialPath != AgyUnifiedTokenFilePath(home) {
+		t.Fatalf("expected unified credential path %q, got %q", AgyUnifiedTokenFilePath(home), res.CredentialPath)
+	}
+	if _, err := os.Stat(AgyUnifiedSessionFlagPath(home)); err != nil {
+		t.Fatalf("expected unified session flag created, err=%v", err)
+	}
+	fp1 := AgyAuthFingerprint(home)
+	if fp1 == "" {
+		t.Fatalf("expected non-empty AgyAuthFingerprint for unified token")
+	}
+
+	// 验证自愈机制可修复被截断的 antigravity-oauth-token-unified
+	if err := os.WriteFile(AgyUnifiedTokenFilePath(home), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := EnsureHealthyAgyTokenFile(home)
+	if err != nil || !repaired {
+		t.Fatalf("expected unified token file repaired, got repaired=%v err=%v", repaired, err)
+	}
+}
+
+

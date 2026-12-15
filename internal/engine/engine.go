@@ -133,6 +133,8 @@ func classifyAuthFailure(lower string) (int, bool) {
 		"you are not logged into",
 		"waiting for authentication",
 		"please sign in",
+		"not signed in",
+		"incomplete unified onboarding",
 		"sign in again",
 		"launch the cli without arguments to sign in",
 		"please login",

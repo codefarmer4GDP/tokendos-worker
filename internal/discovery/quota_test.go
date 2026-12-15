@@ -1062,3 +1062,56 @@ exit 1
 	}
 }
 
+func TestAntigravityUnifiedTokenQuotaAndEmail(t *testing.T) {
+	tmpHome := t.TempDir()
+	agyDir := filepath.Join(tmpHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.WriteAgyTokenFileWithMeta(tmpHome, "ya29.uni", "1//rt-uni", "Bearer", time.Now().Add(time.Hour), "consumer", "", "unified-quota@gmail.com", true); err != nil {
+		t.Fatal(err)
+	}
+
+	qs := NewQuotaService()
+	sc := config.SlotConfig{
+		SlotID:     "agy-unified-slot",
+		EngineType: config.EngineAntigravityCLI,
+		HomeDir:    tmpHome,
+	}
+	em, _ := qs.ResolveLocalIdentity(sc)
+	if em != "unified-quota@gmail.com" {
+		t.Fatalf("expected ResolveLocalIdentity email=unified-quota@gmail.com, got %q", em)
+	}
+
+	envCapture := filepath.Join(t.TempDir(), "force-file.txt")
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy-unified-usage.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%%s' "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" > %q
+  cat <<'EOF'
+{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude Models","buckets":[{"id":"claude-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2029-12-03T08:22:25Z"}]}]}}}
+EOF
+  exit 0
+fi
+exit 1
+`, envCapture)
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sc.CLIBinary = mockAgy
+	snap := qs.QuerySlot(context.Background(), sc, true)
+	if snap.Source != "live" || snap.Email != "unified-quota@gmail.com" || len(snap.Windows) != 1 || snap.Windows[0].RemainingPercent != 90 {
+		t.Fatalf("expected live unified quota snapshot with email, got %+v", snap)
+	}
+	gotEnv, _ := os.ReadFile(envCapture)
+	if string(gotEnv) != "true" {
+		t.Fatalf("expected AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true, got %q", string(gotEnv))
+	}
+
+	// incomplete unified onboarding 应归类为 AuthInvalid=true
+	if !IsQuotaAuthFailure("agy usage 查询失败: incomplete unified onboarding: no plan selected") {
+		t.Fatalf("expected incomplete unified onboarding classified as AuthInvalid")
+	}
+}
+
+

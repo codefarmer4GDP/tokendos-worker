@@ -606,37 +606,39 @@ func loadAntigravityCred(dirs []string) (antigravityLocalCred, bool) {
 			}
 		}
 
-		// 仅检查官方 agy CLI 文件令牌是否存在，并从非敏感的 id_token/email 中提取展示邮箱（绝不读取或导出 access_token/refresh_token）
-		agyTokenPath := filepath.Join(dir, ".gemini", "antigravity-cli", auth.AgyTokenFileName)
+		// 仅检查官方 agy CLI 文件令牌是否存在，并从非敏感的 id_token_email/id_token/email 中提取展示邮箱（绝不读取或导出 access_token/refresh_token）
 		var tokenModTime time.Time
-		if info, err := os.Stat(agyTokenPath); err == nil && !info.IsDir() && info.Size() > 0 {
-			cred.HasCLIAuth = true
-			foundAny = true
-			tokenModTime = info.ModTime()
-			if cred.Email == "" {
-				if raw, rerr := os.ReadFile(agyTokenPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
-					var doc map[string]any
-					if json.Unmarshal(raw, &doc) == nil {
-						if v := firstMapString(doc, "email"); v != "" {
-							cred.Email = v
-						} else if tokObj, ok := doc["token"].(map[string]any); ok {
-							if v := firstMapString(tokObj, "email"); v != "" {
+		for _, agyTokenPath := range auth.AgyTokenFilePaths(dir) {
+			if info, err := os.Stat(agyTokenPath); err == nil && !info.IsDir() && info.Size() > 0 {
+				cred.HasCLIAuth = true
+				foundAny = true
+				tokenModTime = info.ModTime()
+				if cred.Email == "" {
+					if raw, rerr := os.ReadFile(agyTokenPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
+						var doc map[string]any
+						if json.Unmarshal(raw, &doc) == nil {
+							if v := firstMapString(doc, "id_token_email", "idTokenEmail", "email", "user_email", "userEmail"); v != "" {
 								cred.Email = v
-							}
-						}
-						if cred.Email == "" {
-							idTok := firstMapString(doc, "id_token", "idToken")
-							if idTok == "" {
-								if tokObj, ok := doc["token"].(map[string]any); ok {
-									idTok = firstMapString(tokObj, "id_token", "idToken")
+							} else if tokObj, ok := doc["token"].(map[string]any); ok {
+								if v := firstMapString(tokObj, "id_token_email", "idTokenEmail", "email", "user_email", "userEmail"); v != "" {
+									cred.Email = v
 								}
 							}
-							if claims := extractJWTClaimsMap(idTok); claims != nil {
-								cred.Email = firstMapString(claims, "email")
+							if cred.Email == "" {
+								idTok := firstMapString(doc, "id_token", "idToken")
+								if idTok == "" {
+									if tokObj, ok := doc["token"].(map[string]any); ok {
+										idTok = firstMapString(tokObj, "id_token", "idToken")
+									}
+								}
+								if claims := extractJWTClaimsMap(idTok); claims != nil {
+									cred.Email = firstMapString(claims, "email")
+								}
 							}
 						}
 					}
 				}
+				break
 			}
 		}
 
@@ -746,6 +748,16 @@ func parseAgyEmailFromLogContent(content string) string {
 				return em
 			}
 		}
+		if idx := strings.Index(line, "Signed in as "); idx >= 0 {
+			rest := line[idx+len("Signed in as "):]
+			if end := strings.IndexAny(rest, " \t\r\n,("); end >= 0 {
+				rest = rest[:end]
+			}
+			rest = strings.TrimSuffix(rest, ".")
+			if em := sanitizeExtractedEmail(rest); em != "" {
+				return em
+			}
+		}
 	}
 	return ""
 }
@@ -791,6 +803,9 @@ func discoverAntigravityViaCLI(ctx context.Context, dirs []string, proxyURL, cli
 	var overrides []string
 	if _, exists := os.LookupEnv("AGY_CLI_DISABLE_AUTO_UPDATE"); !exists {
 		overrides = append(overrides, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	}
+	if cred.HasCLIAuth {
+		overrides = append(overrides, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
 	}
 	if cred.ADCEnabled {
 		overrides = append(overrides, "AGY_ADC_AUTH=true")
