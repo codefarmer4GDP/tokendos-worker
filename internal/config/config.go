@@ -48,6 +48,7 @@ const (
 	DefaultQuotaSyncIntervalSec   = 180
 	DefaultMaxFailoverAttempts    = 3
 	DefaultUsageRetentionDays     = 90
+	DefaultRuntimeCheckIntervalSec = 6 * 3600
 )
 
 // ActiveWindowConfig 槽位活跃作息时间窗配置
@@ -211,13 +212,64 @@ func (u UsageConfig) EffectiveRetentionDays() int {
 	return *u.RetentionDays
 }
 
+// RuntimeCheckConfig CLI 运行时新版本定时检查配置
+type RuntimeCheckConfig struct {
+	Enabled          *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	CheckIntervalSec int    `yaml:"check_interval_sec,omitempty" json:"check_interval_sec,omitempty"`
+	Mirror           string `yaml:"mirror,omitempty" json:"mirror,omitempty"`
+	ProxyURL         string `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+}
+
+// ApplyDefaults 填充 CLI 运行时新版本定时检查默认值
+func (r *RuntimeCheckConfig) ApplyDefaults() {
+	if r.Enabled == nil {
+		r.Enabled = boolValPtr(true)
+	}
+	if r.CheckIntervalSec <= 0 {
+		r.CheckIntervalSec = DefaultRuntimeCheckIntervalSec
+	} else if r.CheckIntervalSec < 60 {
+		r.CheckIntervalSec = 60
+	}
+	r.Mirror = strings.ToLower(strings.TrimSpace(r.Mirror))
+	if r.Mirror == "" {
+		r.Mirror = "npmmirror"
+	}
+	r.ProxyURL = strings.TrimSpace(r.ProxyURL)
+}
+
+// EffectiveEnabled 返回是否启用后台定时检查 CLI 运行时新版本
+func (r RuntimeCheckConfig) EffectiveEnabled() bool {
+	return r.Enabled == nil || *r.Enabled
+}
+
+// EffectiveIntervalSec 返回实际生效的定时检查间隔秒数（默认 21600 秒 / 6 小时）
+func (r RuntimeCheckConfig) EffectiveIntervalSec() int {
+	if r.CheckIntervalSec <= 0 {
+		return DefaultRuntimeCheckIntervalSec
+	}
+	if r.CheckIntervalSec < 60 {
+		return 60
+	}
+	return r.CheckIntervalSec
+}
+
+// EffectiveMirror 返回实际生效的版本检查镜像源
+func (r RuntimeCheckConfig) EffectiveMirror() string {
+	m := strings.ToLower(strings.TrimSpace(r.Mirror))
+	if m == "official" {
+		return "official"
+	}
+	return "npmmirror"
+}
+
 // WorkerConfig tokendos-worker 顶层配置
 type WorkerConfig struct {
-	WorkerID    string          `yaml:"worker_id" json:"worker_id"`
-	AdminListen string          `yaml:"admin_listen" json:"admin_listen"`
-	Inference   InferenceConfig `yaml:"inference" json:"inference"`
-	Usage       UsageConfig     `yaml:"usage,omitempty" json:"usage,omitempty"`
-	Slots       []SlotConfig    `yaml:"slots" json:"slots"`
+	WorkerID     string             `yaml:"worker_id" json:"worker_id"`
+	AdminListen  string             `yaml:"admin_listen" json:"admin_listen"`
+	Inference    InferenceConfig    `yaml:"inference" json:"inference"`
+	Usage        UsageConfig        `yaml:"usage,omitempty" json:"usage,omitempty"`
+	RuntimeCheck RuntimeCheckConfig `yaml:"runtime_check,omitempty" json:"runtime_check,omitempty"`
+	Slots        []SlotConfig       `yaml:"slots" json:"slots"`
 }
 
 // ApplyDefaults 填充缺省值并规范化字段
@@ -234,6 +286,7 @@ func (c *WorkerConfig) ApplyDefaults() {
 	}
 	c.Inference.ApplyDefaults()
 	c.Usage.ApplyDefaults()
+	c.RuntimeCheck.ApplyDefaults()
 	for i := range c.Slots {
 		c.Slots[i].ApplyDefaults()
 	}
@@ -469,6 +522,15 @@ func (c *WorkerConfig) Validate() error {
 	}
 	if c.Usage.RetentionDays != nil && *c.Usage.RetentionDays < 0 {
 		return fmt.Errorf("config: usage.retention_days %d 不能为负数", *c.Usage.RetentionDays)
+	}
+	if m := strings.ToLower(strings.TrimSpace(c.RuntimeCheck.Mirror)); m != "" && m != "npmmirror" && m != "official" {
+		return fmt.Errorf("config: runtime_check.mirror %q 不受支持（仅支持 npmmirror / official）", m)
+	}
+	if p := strings.TrimSpace(c.RuntimeCheck.ProxyURL); p != "" {
+		u, err := url.Parse(p)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("config: runtime_check.proxy_url %q 不是合法的代理 URL", p)
+		}
 	}
 	seenKeys := make(map[string]bool, len(c.Inference.APIKeys))
 	for _, k := range c.Inference.APIKeys {

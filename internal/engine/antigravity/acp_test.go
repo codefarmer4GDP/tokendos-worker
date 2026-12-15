@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/codefarmer4GDP/tokendos-worker/internal/config"
+	"github.com/codefarmer4GDP/tokendos-worker/internal/engine"
 	edgepb "github.com/codefarmer4GDP/tokendos-worker/internal/proto"
 	tdruntime "github.com/codefarmer4GDP/tokendos-worker/internal/runtime"
 )
@@ -134,6 +135,16 @@ func runMockAgyACP() {
 				{"modelId": "gemini-4-argon-high", "name": "Gemini 4 Argon (High)"},
 				{"modelId": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (High)"},
 			}
+			if scenario == "stale_429_then_ok" {
+				// session/new 阶段即模拟历史 429 日志已存在于 acp-server-*.log，验证本轮从 EOF cursor 起读不会误杀
+				if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+					logDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
+					_ = os.MkdirAll(logDir, 0o755)
+					logFile := filepath.Join(logDir, fmt.Sprintf("acp-server-20261215_115900-%d.log", os.Getpid()))
+					_ = os.WriteFile(logFile, []byte("2026/12/15 11:59:00 transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429); retrying in 4s (attempt 1 of 10)\n"), 0o644)
+				}
+			}
+
 			writeLine(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -255,6 +266,61 @@ func runMockAgyACP() {
 					"result":  map[string]any{"stopReason": "end_turn"},
 				})
 				continue
+			}
+
+			if strings.Contains(promptStr, "MOCK_LOG_429_HANG") {
+				if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+					logDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
+					_ = os.MkdirAll(logDir, 0o755)
+					logFile := filepath.Join(logDir, fmt.Sprintf("acp-server-20261215_120000-%d.log", os.Getpid()))
+					if f, lerr := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); lerr == nil {
+						_, _ = f.WriteString("2026/12/15 11:22:01 machine_generate.go:598: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429); retrying in 120s (attempt 1 of 10)\n")
+						_ = f.Close()
+					}
+				}
+				time.Sleep(5 * time.Second)
+				continue
+			}
+
+			if strings.Contains(promptStr, "MOCK_HANG_NO_FRAME") {
+				time.Sleep(5 * time.Second)
+				continue
+			}
+
+			if strings.Contains(promptStr, "MOCK_FIRST_FRAME_THEN_LONG_PAUSE") {
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"content":       map[string]any{"type": "text", "text": "thinking_first"},
+						},
+					},
+				})
+				time.Sleep(450 * time.Millisecond)
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "ACP_AFTER_FIRST_FRAME_OK"},
+						},
+					},
+				})
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+				continue
+			}
+
+			if scenario == "stale_429_then_ok" {
+				time.Sleep(120 * time.Millisecond)
 			}
 
 			if strings.Contains(promptStr, "TRIGGER_TOOL_AND_DENY_BUILTIN") && mcpURL != "" {
@@ -1788,5 +1854,301 @@ func TestACPExecutorErrorDetectorBannerAndShortText(t *testing.T) {
 	pending, errMsg, isErr = shortDet.Finish()
 	if isErr || errMsg != "" || pending != "⚠" {
 		t.Fatalf("expected pending short text flushed on Finish(), got pending=%q errMsg=%q isErr=%v", pending, errMsg, isErr)
+	}
+}
+
+func TestACPInspectLogLineAndCursor(t *testing.T) {
+	// 1. 命中真实 429 重试日志（attempt 1 也应立即快速熔断并被 ClassifyCLIError 归类为 429）
+	line429 := "2026/12/15 11:22:01 machine_generate.go:598: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429); retrying in 4s (attempt 1 of 10)"
+	msg, fast := inspectACPLogLine(line429)
+	if !fast {
+		t.Fatalf("expected fast fail for 429 retry line")
+	}
+	httpSt, rateLim, _, _, _ := engine.ClassifyCLIError(msg)
+	if httpSt != 429 || !rateLim {
+		t.Fatalf("expected ClassifyCLIError -> (429, true), got (%d, %v), msg=%q", httpSt, rateLim, msg)
+	}
+
+	// 2. 非 429 短暂第 1 次重试不误杀，第 2 次或 >=8s 长重试触发 503 熔断
+	if _, fast := inspectACPLogLine("2026/12/15 11:22:01 transport error (Unavailable): temporary glitch; retrying in 3s (attempt 1 of 5)"); fast {
+		t.Fatalf("expected first short non-429 retry not to fast-fail")
+	}
+	msg503, fast := inspectACPLogLine("2026/12/15 11:22:05 transport error (Unavailable): overloaded; retrying in 9s (attempt 2 of 5)")
+	if !fast {
+		t.Fatalf("expected attempt>=2 / >=8s retry to fast-fail as 503")
+	}
+	if st, rl, _, _, _ := engine.ClassifyCLIError(msg503); st != 503 || !rl {
+		t.Fatalf("expected ClassifyCLIError -> (503, true), got (%d, %v), msg=%q", st, rl, msg503)
+	}
+
+	// 3. 普通文本包含 retrying in 字样不误触发
+	if _, fast := inspectACPLogLine("user prompt text: please keep retrying in mind when debugging HTTP 429 examples"); fast {
+		t.Fatalf("expected prose without retry duration/attempt not to fast-fail")
+	}
+
+	// 4. 日志 cursor 只读起始偏移量之后的增量内容
+	logDir := t.TempDir()
+	pid := 42424
+	logPath := filepath.Join(logDir, fmt.Sprintf("acp-server-20261215_120000-%d.log", pid))
+	oldData := "2026/12/15 11:00:00 transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429); retrying in 4s (attempt 1)\n"
+	if err := os.WriteFile(logPath, []byte(oldData), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	proc := &acpProcHandle{pid: pid, logDir: logDir}
+	cursor := captureACPLogCursor(proc)
+	if cursor.offset != int64(len(oldData)) {
+		t.Fatalf("expected cursor offset=%d, got %d", len(oldData), cursor.offset)
+	}
+	if lines := readNewACPLogLines(proc, &cursor); len(lines) != 0 {
+		t.Fatalf("expected no new lines right after cursor capture, got %v", lines)
+	}
+
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	newLine := "2026/12/15 12:00:01 transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429); retrying in 12s (attempt 1)"
+	_, _ = f.WriteString(newLine) // 故意不写结尾换行符，验证也能即时识别 fastFail
+	_ = f.Close()
+
+	lines := readNewACPLogLines(proc, &cursor)
+	if len(lines) != 1 || lines[0] != newLine {
+		t.Fatalf("expected new fast-fail line without trailing newline, got %v", lines)
+	}
+}
+
+func TestACPPreFirstFrameLog429FastFailAndWarmIsolation(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "slot-home")
+	agyCfgDir := filepath.Join(slotHome, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(agyCfgDir, 0o700)
+	_ = os.WriteFile(filepath.Join(agyCfgDir, "settings.json"), []byte(`{"auth":"ok"}`), 0o600)
+	recordFile := filepath.Join(tmpDir, "records.txt")
+
+	t.Setenv("GO_WANT_MOCK_AGY", "1")
+	t.Setenv("MOCK_AGY_RECORD_FILE", recordFile)
+	t.Setenv("MOCK_AGY_SCENARIO", "")
+
+	eng := New(config.SlotConfig{
+		SlotID:         "slot-acp-fast429",
+		HomeDir:        slotHome,
+		CLIBinary:      exe,
+		MaxConcurrency: 1,
+		Models:         []string{"gemini-4-neon-high"},
+	})
+	eng.SetACPPreFirstFrameLimits(4*time.Second, 25*time.Millisecond)
+	defer eng.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. 触发内部 429 日志重试并挂起：应在首帧前 < 1s 快速熔断并返回 HTTP 429 EventError
+	start := time.Now()
+	var gotErrEv *edgepb.ErrorDetail
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-fast-429",
+		ConversationKey: "conv-fast-429",
+		Model:           "gemini-4-neon-high",
+		Messages: []*edgepb.CanonicalMessage{{
+			Role:   "user",
+			Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "please MOCK_LOG_429_HANG"}},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error {
+		if ev.EventType == edgepb.EventError {
+			gotErrEv = ev.Error
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Infer returned unexpected Go error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if gotErrEv == nil {
+		t.Fatalf("expected EventError from fast 429 detection")
+	}
+	if gotErrEv.HTTPStatus != 429 || !gotErrEv.RateLimited || gotErrEv.Code != "rate_limit_error" {
+		t.Fatalf("expected 429 rate_limit_error EventError, got %+v", gotErrEv)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected fast fail well before CLI hang/timeout, took %s", elapsed)
+	}
+
+	// 2. 紧接着以相同 convKey 发起正常请求：必须销毁重建新进程而非复用 fastFailed 进程，且正常成功
+	var gotText string
+	var secondErr *edgepb.ErrorDetail
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-recover-after-429",
+		ConversationKey: "conv-fast-429",
+		Model:           "gemini-4-neon-high",
+		Messages: []*edgepb.CanonicalMessage{{
+			Role:   "user",
+			Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "normal recovery request"}},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error {
+		if ev.EventType == edgepb.EventTextDelta {
+			gotText += ev.Text
+		}
+		if ev.EventType == edgepb.EventError {
+			secondErr = ev.Error
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("recovery Infer failed: %v", err)
+	}
+	if secondErr != nil || !strings.Contains(gotText, "ACP_OK") {
+		t.Fatalf("expected clean recovery ACP_OK, got text=%q err=%+v", gotText, secondErr)
+	}
+
+	recRaw, err := os.ReadFile(recordFile)
+	if err != nil {
+		t.Fatalf("read recordFile: %v", err)
+	}
+	if got := strings.Count(string(recRaw), "MODE=acp PID="); got != 2 {
+		t.Fatalf("expected fastFailed ACP proc not reused and 2nd request to spawn new PID, got %d:\n%s", got, string(recRaw))
+	}
+}
+
+func TestACPPreFirstFrameTimeoutAndPostFirstFrameLongGen(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "slot-home")
+	agyCfgDir := filepath.Join(slotHome, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(agyCfgDir, 0o700)
+	_ = os.WriteFile(filepath.Join(agyCfgDir, "settings.json"), []byte(`{"auth":"ok"}`), 0o600)
+
+	t.Setenv("GO_WANT_MOCK_AGY", "1")
+	t.Setenv("MOCK_AGY_RECORD_FILE", filepath.Join(tmpDir, "records.txt"))
+	t.Setenv("MOCK_AGY_SCENARIO", "")
+
+	eng := New(config.SlotConfig{
+		SlotID:         "slot-acp-timeout",
+		HomeDir:        slotHome,
+		CLIBinary:      exe,
+		MaxConcurrency: 1,
+		Models:         []string{"gemini-4-neon-high"},
+	})
+	eng.SetACPPreFirstFrameLimits(220*time.Millisecond, 25*time.Millisecond)
+	defer eng.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. 完全静默无首帧：触发首帧前总超时兜底 (503)
+	start := time.Now()
+	var errEv *edgepb.ErrorDetail
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-hang-no-frame",
+		ConversationKey: "conv-hang",
+		Model:           "gemini-4-neon-high",
+		Messages: []*edgepb.CanonicalMessage{{
+			Role:   "user",
+			Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "MOCK_HANG_NO_FRAME"}},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error {
+		if ev.EventType == edgepb.EventError {
+			errEv = ev.Error
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("hang Infer returned error: %v", err)
+	}
+	if errEv == nil || errEv.HTTPStatus != 503 || !errEv.RateLimited {
+		t.Fatalf("expected 503 pre-first-frame timeout EventError, got %+v", errEv)
+	}
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected pre-first-frame timeout well under 1.5s, took %s", elapsed)
+	}
+
+	// 2. 先吐出 thinking 首帧，再暂停 450ms（超过 220ms firstFrameTimeout）：不得误杀正常长思考/生成任务
+	var thinkOut, textOut, stopReason string
+	var postFirstErr *edgepb.ErrorDetail
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-post-first-long",
+		ConversationKey: "conv-long-after-first",
+		Model:           "gemini-4-neon-high",
+		Messages: []*edgepb.CanonicalMessage{{
+			Role:   "user",
+			Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "MOCK_FIRST_FRAME_THEN_LONG_PAUSE"}},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error {
+		switch ev.EventType {
+		case edgepb.EventThinkingDelta:
+			thinkOut += ev.Text
+		case edgepb.EventTextDelta:
+			textOut += ev.Text
+		case edgepb.EventFinish:
+			stopReason = ev.StopReason
+		case edgepb.EventError:
+			postFirstErr = ev.Error
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("post-first-frame long pause Infer failed: %v", err)
+	}
+	if postFirstErr != nil || thinkOut != "thinking_first" || textOut != "ACP_AFTER_FIRST_FRAME_OK" || stopReason != "end_turn" {
+		t.Fatalf("expected full success after first frame, think=%q text=%q stop=%q err=%+v", thinkOut, textOut, stopReason, postFirstErr)
+	}
+}
+
+func TestACPPreFirstFrameCursorIgnoresHistoricalLog(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	slotHome := filepath.Join(tmpDir, "slot-home")
+	agyCfgDir := filepath.Join(slotHome, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(agyCfgDir, 0o700)
+	_ = os.WriteFile(filepath.Join(agyCfgDir, "settings.json"), []byte(`{"auth":"ok"}`), 0o600)
+
+	t.Setenv("GO_WANT_MOCK_AGY", "1")
+	t.Setenv("MOCK_AGY_RECORD_FILE", filepath.Join(tmpDir, "records.txt"))
+	t.Setenv("MOCK_AGY_SCENARIO", "stale_429_then_ok")
+
+	eng := New(config.SlotConfig{
+		SlotID:         "slot-acp-stale-log",
+		HomeDir:        slotHome,
+		CLIBinary:      exe,
+		MaxConcurrency: 1,
+		Models:         []string{"gemini-4-neon-high"},
+	})
+	eng.SetACPPreFirstFrameLimits(2*time.Second, 20*time.Millisecond)
+	defer eng.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var textOut string
+	var errEv *edgepb.ErrorDetail
+	if err := eng.Infer(ctx, &edgepb.CanonicalRequest{
+		RequestID:       "r-stale-log",
+		ConversationKey: "conv-stale-log",
+		Model:           "gemini-4-neon-high",
+		Messages: []*edgepb.CanonicalMessage{{
+			Role:   "user",
+			Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "hello after stale 429"}},
+		}},
+	}, func(ev *edgepb.CanonicalEvent) error {
+		if ev.EventType == edgepb.EventTextDelta {
+			textOut += ev.Text
+		}
+		if ev.EventType == edgepb.EventError {
+			errEv = ev.Error
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Infer failed: %v", err)
+	}
+	if errEv != nil || !strings.Contains(textOut, "ACP_OK") {
+		t.Fatalf("expected historical 429 log before prompt not to trigger fast-fail, text=%q err=%+v", textOut, errEv)
 	}
 }

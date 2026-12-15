@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2474,5 +2475,203 @@ func TestAdminTokenAuth(t *testing.T) {
 		t.Fatalf("Basic auth failed: err=%v resp=%v", err, resp3)
 	}
 	resp3.Body.Close()
+}
+
+func TestAdminRuntimeUpdateCheckAndBackgroundScheduler(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "accounts.yaml")
+	cfg := &config.WorkerConfig{WorkerID: "w-rt-update"}
+	pool := dispatch.New(cfg, cfgPath, func(slot config.SlotConfig) engine.Engine {
+		return &dummyEngine{slot: slot}
+	})
+	defer pool.CloseAll()
+
+	adm := NewServer("127.0.0.1:0", pool, nil)
+
+	var latestCodex atomic.Value
+	latestCodex.Store("0.177.4")
+	var installedCodex atomic.Value
+	installedCodex.Store("0.114.0")
+
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/@openai/codex/latest":
+			_, _ = fmt.Fprintf(w, `{"version":%q}`, latestCodex.Load().(string))
+		case "/@anthropic-ai/claude-code/latest":
+			_, _ = w.Write([]byte(`{"version":"2.1.347"}`))
+		default:
+			if strings.HasPrefix(r.URL.Path, "/manifests/") {
+				_, _ = w.Write([]byte(`{"version":"1.5.31"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	checker := adm.RuntimeUpdateChecker()
+	checker.SetEndpoints(tdruntime.UpdateEndpoints{
+		NpmmirrorBaseURL:           upstreamSrv.URL,
+		NpmOfficialBaseURL:         upstreamSrv.URL,
+		AntigravityManifestBaseURL: upstreamSrv.URL,
+	})
+	checker.SetDetectFunc(func(ctx context.Context, baseHome ...string) tdruntime.RuntimesReport {
+		return tdruntime.RuntimesReport{
+			Runtimes: []tdruntime.RuntimeEntry{
+				{
+					Vendor:      tdruntime.VendorCodex,
+					DisplayName: "OpenAI Codex CLI",
+					Installed:   true,
+					Version:     installedCodex.Load().(string),
+					Source:      tdruntime.SourceManaged,
+				},
+				{
+					Vendor:      tdruntime.VendorClaude,
+					DisplayName: "Claude Code CLI",
+					Installed:   true,
+					Version:     "2.1.347",
+					Source:      tdruntime.SourceManaged,
+				},
+				{
+					Vendor:      tdruntime.VendorAntigravity,
+					DisplayName: "Google Antigravity CLI (agy)",
+					Installed:   false,
+				},
+			},
+		}
+	})
+
+	adm.InstallManager().SetInstallRunner(func(ctx context.Context, req tdruntime.InstallRequest, logFn func(string)) (*tdruntime.RuntimeEntry, error) {
+		installedCodex.Store(latestCodex.Load().(string))
+		return &tdruntime.RuntimeEntry{
+			Vendor:     req.Vendor,
+			Installed:  true,
+			Version:    installedCodex.Load().(string),
+			BinaryPath: "/mock/codex",
+			Source:     tdruntime.SourceManaged,
+		}, nil
+	})
+
+	ts := httptest.NewServer(adm.Handler())
+	defer ts.Close()
+
+	// 1. 启动后台定时检查协程，确认自动探测到 Codex 新版本并同步到 /api/status
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	adm.startBackgroundRuntimeUpdateCheckWithDelays(bgCtx, 15*time.Millisecond, func() (bool, time.Duration, tdruntime.CheckUpdatesRequest) {
+		return true, 60 * time.Millisecond, tdruntime.CheckUpdatesRequest{Mirror: tdruntime.MirrorNpmmirror}
+	})
+
+	var gotStatus struct {
+		WorkerID       string                         `json:"worker_id"`
+		RuntimeUpdates tdruntime.RuntimeUpdateSummary `json:"runtime_updates"`
+	}
+	foundInStatus := false
+	for i := 0; i < 40; i++ {
+		resp, err := http.Get(ts.URL + "/api/status")
+		if err != nil {
+			t.Fatalf("GET /api/status failed: %v", err)
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&gotStatus)
+		resp.Body.Close()
+		if gotStatus.RuntimeUpdates.UpdateCount == 1 && len(gotStatus.RuntimeUpdates.Updates) == 1 {
+			foundInStatus = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !foundInStatus || gotStatus.RuntimeUpdates.Updates[0].LatestVersion != "0.177.4" {
+		t.Fatalf("expected background runtime update check in /api/status, got %+v", gotStatus)
+	}
+	bgCancel()
+
+	// 2. GET /api/runtimes 直接带回缓存的 update_available 信息，不触发额外上游请求
+	hitsBefore := upstreamHits.Load()
+	rtResp, err := http.Get(ts.URL + "/api/runtimes")
+	if err != nil || rtResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/runtimes failed: err=%v resp=%v", err, rtResp)
+	}
+	var report tdruntime.RuntimesReport
+	_ = json.NewDecoder(rtResp.Body).Decode(&report)
+	rtResp.Body.Close()
+	if report.UpdateCount != 1 || upstreamHits.Load() != hitsBefore {
+		t.Fatalf("expected cached update_count=1 without extra upstream hits, got report=%+v hitsBefore=%d hitsAfter=%d", report, hitsBefore, upstreamHits.Load())
+	}
+
+	// 3. POST /api/runtimes/check-updates 主动检查新发布的 0.178.0
+	latestCodex.Store("0.178.0")
+	chkResp, err := http.Post(ts.URL+"/api/runtimes/check-updates", "application/json", strings.NewReader(`{}`))
+	if err != nil || chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/runtimes/check-updates failed: err=%v resp=%v", err, chkResp)
+	}
+	var chkReport tdruntime.RuntimesReport
+	_ = json.NewDecoder(chkResp.Body).Decode(&chkReport)
+	chkResp.Body.Close()
+	if chkReport.UpdateCount != 1 || chkReport.Runtimes[0].LatestVersion != "0.178.0" || !chkReport.Runtimes[0].UpdateAvailable {
+		t.Fatalf("expected manual check to detect 0.178.0, got %+v", chkReport)
+	}
+
+	// 4. 通过 InstallManager 更新 Codex 后，回调自动刷新 /api/status 中的 runtime_updates 为 0
+	instResp, err := http.Post(ts.URL+"/api/runtimes/install", "application/json", strings.NewReader(`{"vendor":"codex","action":"update","mirror":"npmmirror"}`))
+	if err != nil || instResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/runtimes/install failed: err=%v resp=%v", err, instResp)
+	}
+	instResp.Body.Close()
+
+	cleared := false
+	for i := 0; i < 40; i++ {
+		resp, _ := http.Get(ts.URL + "/api/status")
+		_ = json.NewDecoder(resp.Body).Decode(&gotStatus)
+		resp.Body.Close()
+		if gotStatus.RuntimeUpdates.UpdateCount == 0 {
+			cleared = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !cleared {
+		t.Fatalf("expected runtime_updates cleared after CLI update task completed, got %+v", gotStatus.RuntimeUpdates)
+	}
+
+	// 5. PUT /api/config 更新 runtime_check 部分字段时保留其余字段
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", strings.NewReader(`{"runtime_check":{"proxy_url":"http://127.0.0.1:7890","check_interval_sec":3600}}`))
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/config runtime_check failed: err=%v resp=%v", err, putResp)
+	}
+	putResp.Body.Close()
+
+	putReq2, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", strings.NewReader(`{"runtime_check":{"enabled":false}}`))
+	putResp2, err := http.DefaultClient.Do(putReq2)
+	if err != nil || putResp2.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/config partial runtime_check failed: err=%v resp=%v", err, putResp2)
+	}
+	var putBody2 struct {
+		OK     bool                `json:"ok"`
+		Config dispatch.ConfigView `json:"config"`
+	}
+	_ = json.NewDecoder(putResp2.Body).Decode(&putBody2)
+	putResp2.Body.Close()
+	if putBody2.Config.RuntimeCheck.EffectiveEnabled() ||
+		putBody2.Config.RuntimeCheck.ProxyURL != "http://127.0.0.1:7890" ||
+		putBody2.Config.RuntimeCheck.EffectiveIntervalSec() != 3600 {
+		t.Fatalf("unexpected partial runtime_check update result: %+v", putBody2.Config.RuntimeCheck)
+	}
+
+	// 6. 验证嵌入式 Web 管理台包含 CLI 版本检查提示与更新交互元素
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: err=%v resp=%v", err, uiResp)
+	}
+	uiBytes, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	uiStr := string(uiBytes)
+	for _, needle := range []string{"runtime-update-banner", "sb-runtime-update-badge", "checkRuntimeUpdates", "/api/runtimes/check-updates", "updateAllRuntimes"} {
+		if !strings.Contains(uiStr, needle) {
+			t.Fatalf("expected embedded UI HTML to contain %q", needle)
+		}
+	}
 }
 

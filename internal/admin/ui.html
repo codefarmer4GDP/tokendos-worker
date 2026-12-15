@@ -306,6 +306,12 @@
       color: var(--text-3);
       font-variant-numeric: tabular-nums;
     }
+    .nav-count.warn {
+      background: rgba(var(--warn-rgb), 0.2);
+      color: var(--warn);
+      font-weight: 700;
+    }
+    .nav-count.is-hidden { display: none; }
     .nav-item.active .nav-count {
       background: rgba(var(--primary-rgb), 0.22);
       color: var(--primary);
@@ -2174,6 +2180,7 @@
             </svg>
           </span>
           <span class="nav-label">CLI 运行时</span>
+          <span class="nav-count warn is-hidden" id="sb-runtime-update-badge" title="检测到 CLI 运行时新版本"></span>
           <span class="nav-count" id="cnt-runtimes">-</span>
         </button>
 
@@ -2234,6 +2241,15 @@
         <!-- 同出口 IP 冲突预警 -->
         <div id="ip-conflict-banner" class="notice-bar warn" style="display:none;">
           <span id="ip-conflict-text"></span>
+        </div>
+
+        <!-- CLI 运行时新版本更新提示条 -->
+        <div id="runtime-update-banner" class="notice-bar" style="display:none;">
+          <span id="runtime-update-banner-text"></span>
+          <div class="row-flex" style="flex:none;gap:8px;">
+            <button type="button" class="btn primary xs" onclick="switchView('runtimes')">前往更新</button>
+            <button type="button" class="notice-close" title="暂不提示当前版本" onclick="dismissRuntimeUpdateBanner()">&times;</button>
+          </div>
         </div>
 
         <!-- ══════════ 视图 1：账号工作台（默认首屏，对齐参考截图） ══════════ -->
@@ -2828,20 +2844,44 @@
           <div class="top-toolbar">
             <div>
               <div class="panel-title">终端运行时环境 (CLI Runtimes)</div>
-              <div class="panel-sub">检测并一键安装、更新或卸载 Codex、Claude Code 与 Antigravity CLI；缺失 Node 时自动下载便携版 Node 22</div>
+              <div class="panel-sub">检测并一键安装、更新或卸载 Codex、Claude Code 与 Antigravity CLI；定时后台检查新版本并在管理台提示</div>
             </div>
             <div class="row-flex">
               <span class="pill muted" id="portable-node-badge">便携 Node: 检测中…</span>
+              <span class="pill muted" id="runtime-check-status-badge">版本检查: 等待中</span>
+              <button type="button" class="btn sm primary" id="btn-check-runtime-updates" onclick="checkRuntimeUpdates(true)">检查新版本</button>
               <button type="button" class="btn sm" onclick="refreshRuntimes(true)">刷新检测</button>
             </div>
           </div>
 
-          <div class="sub-filter-bar">
-            <div class="row-flex" style="flex:1;min-width:260px;">
-              <span class="muted">下载代理（可选）：</span>
-              <input type="text" id="runtime-proxy-url" class="input" style="max-width:420px;" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
+          <div id="runtimes-update-notice" class="notice-bar" style="display:none;">
+            <span id="runtimes-update-notice-text"></span>
+            <div class="row-flex" style="flex:none;gap:8px;">
+              <button type="button" class="btn primary sm" id="btn-update-all-runtimes" onclick="updateAllRuntimes()">一键更新全部</button>
             </div>
-            <span class="muted">仅用于下载安装包，不影响已挂载账号的独立出口代理</span>
+          </div>
+
+          <div class="sub-filter-bar" style="flex-wrap:wrap;gap:12px;">
+            <div class="row-flex" style="flex:1;min-width:260px;">
+              <span class="muted">下载/检查代理（可选）：</span>
+              <input type="text" id="runtime-proxy-url" class="input" style="max-width:340px;" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" onchange="saveRuntimeCheckConfig()" />
+            </div>
+            <div class="row-flex" style="flex-wrap:wrap;gap:10px;">
+              <label class="row-flex" style="gap:6px;cursor:pointer;">
+                <input type="checkbox" id="runtime-check-enabled" checked onchange="saveRuntimeCheckConfig()" />
+                <span class="muted">定时检查新版本</span>
+              </label>
+              <select id="runtime-check-interval" class="input" style="width:auto;min-width:128px;padding:5px 8px;" onchange="saveRuntimeCheckConfig()">
+                <option value="3600">每 1 小时</option>
+                <option value="21600" selected>每 6 小时</option>
+                <option value="43200">每 12 小时</option>
+                <option value="86400">每 24 小时</option>
+              </select>
+              <select id="runtime-check-mirror" class="input" style="width:auto;min-width:140px;padding:5px 8px;" onchange="saveRuntimeCheckConfig()">
+                <option value="npmmirror" selected>国内镜像 (npmmirror)</option>
+                <option value="official">官方源 (official)</option>
+              </select>
+            </div>
           </div>
 
           <div class="cards-grid" id="runtimes-grid">
@@ -3607,6 +3647,9 @@
       quotaRefreshingIds: new Set(),
       quotaResettingIds: new Set(),
       runtimesReport: null,
+      runtimeCheckRunning: false,
+      lastRuntimeCheckSig: '',
+      runtimeConfigLoadedOnce: false,
       discovered: [],
       cfgLoadedOnce: false,
       infLoadedOnce: false,
@@ -4181,6 +4224,7 @@
         state.connectInfo = ciRes;
 
         renderSidebarMeta();
+        syncRuntimeCheckConfigUI();
         renderGlobalAlerts();
         renderSlotsWorkspace();
         renderDashboard();
@@ -4188,6 +4232,16 @@
         renderInferenceAndKeys();
         renderConnectInfo();
         renderDiscoveredAccounts();
+
+        const ru = stRes?.runtime_updates || null;
+        if (ru) {
+          const sig = `${ru.last_check_at || ''}:${ru.check_seq || 0}:${ru.update_count || 0}`;
+          const prevSig = state.lastRuntimeCheckSig;
+          state.lastRuntimeCheckSig = sig;
+          if (sig !== prevSig && (prevSig !== '' || ru.last_check_at)) {
+            void refreshRuntimes(false);
+          }
+        }
 
         if (state.activeView === 'dashboard') {
           void loadDashboardReport(false);
@@ -4438,6 +4492,59 @@
         const el = document.getElementById(`cnt-${k}`);
         if (el) el.textContent = String(v);
       }
+
+      const updBadge = document.getElementById('sb-runtime-update-badge');
+      if (updBadge) {
+        const summary = getEffectiveRuntimeUpdates();
+        if (summary.updates.length > 0) {
+          updBadge.textContent = `${summary.updates.length} 更新`;
+          updBadge.title = summary.updates.map(u => `${u.display_name}: ${u.current_version} → ${u.latest_version}`).join('\n');
+          updBadge.classList.remove('is-hidden');
+        } else {
+          updBadge.textContent = '';
+          updBadge.classList.add('is-hidden');
+        }
+      }
+    }
+
+    function getEffectiveRuntimeUpdates() {
+      const ru = state.status?.runtime_updates;
+      if (ru && Array.isArray(ru.updates)) {
+        return {
+          updates: ru.updates,
+          lastCheckAt: ru.last_check_at || state.runtimesReport?.last_update_check_at || ''
+        };
+      }
+      const rts = (state.runtimesReport?.runtimes || []).filter(r => r.installed && r.update_available && r.latest_version);
+      return {
+        updates: rts.map(r => ({
+          vendor: r.vendor,
+          display_name: r.display_name,
+          current_version: r.version,
+          latest_version: r.latest_version,
+          source: r.source
+        })),
+        lastCheckAt: state.runtimesReport?.last_update_check_at || ''
+      };
+    }
+
+    function getRuntimeUpdateDismissSig(updates) {
+      return (updates || [])
+        .map(u => `${u.vendor}:${u.latest_version}`)
+        .sort()
+        .join(',');
+    }
+
+    function dismissRuntimeUpdateBanner() {
+      const { updates } = getEffectiveRuntimeUpdates();
+      const sig = getRuntimeUpdateDismissSig(updates);
+      if (sig) {
+        try {
+          localStorage.setItem('tdw_dismissed_runtime_updates', sig);
+        } catch (_) {}
+      }
+      const el = document.getElementById('runtime-update-banner');
+      if (el) el.style.display = 'none';
     }
 
     function renderGlobalAlerts() {
@@ -4451,6 +4558,26 @@
         ipBanner.style.display = 'flex';
       } else {
         ipBanner.style.display = 'none';
+      }
+
+      const rtBanner = document.getElementById('runtime-update-banner');
+      const rtBannerText = document.getElementById('runtime-update-banner-text');
+      if (rtBanner && rtBannerText) {
+        const { updates } = getEffectiveRuntimeUpdates();
+        let dismissedSig = '';
+        try {
+          dismissedSig = localStorage.getItem('tdw_dismissed_runtime_updates') || '';
+        } catch (_) {}
+        const curSig = getRuntimeUpdateDismissSig(updates);
+        if (updates.length > 0 && curSig && curSig !== dismissedSig) {
+          const desc = updates
+            .map(u => `${u.display_name} (${u.current_version || '已安装'} → ${u.latest_version})`)
+            .join('、');
+          rtBannerText.textContent = `CLI 运行时发现新版本：${desc}`;
+          rtBanner.style.display = 'flex';
+        } else {
+          rtBanner.style.display = 'none';
+        }
       }
 
       const inf = state.inferenceRuntime || state.status?.inference || {};
@@ -4587,7 +4714,11 @@
       }
       wrap.style.display = 'inline-flex';
       if (rt.installed) {
-        wrap.innerHTML = `<span class="pill ok" style="cursor:pointer;" onclick="switchView('runtimes')" title="点击管理 CLI 运行时">${esc(rt.display_name)} · ${esc(rt.version || '已安装')}</span>`;
+        if (rt.update_available && rt.latest_version) {
+          wrap.innerHTML = `<span class="pill warn" style="cursor:pointer;" onclick="switchView('runtimes')" title="发现新版本 ${esc(rt.latest_version)}，点击前往更新">${esc(rt.display_name)} · ${esc(rt.version || '已安装')} → 新版 ${esc(rt.latest_version)}</span>`;
+        } else {
+          wrap.innerHTML = `<span class="pill ok" style="cursor:pointer;" onclick="switchView('runtimes')" title="点击管理 CLI 运行时">${esc(rt.display_name)} · ${esc(rt.version || '已安装')}</span>`;
+        }
       } else {
         wrap.innerHTML = `<span class="pill warn" style="cursor:pointer;" onclick="switchView('runtimes')" title="点击一键安装 CLI">${esc(rt.display_name)} 未安装 → 去安装</span>`;
       }
@@ -5532,15 +5663,22 @@
       if (!rts.length) {
         rtWrap.innerHTML = '<div class="muted">正在检测 CLI 运行时…</div>';
       } else {
-        rtWrap.innerHTML = rts.map(rt => `
+        rtWrap.innerHTML = rts.map(rt => {
+          const pillHtml = rt.installed
+            ? (rt.update_available && rt.latest_version
+              ? `<span class="pill blue" style="cursor:pointer;" onclick="switchView('runtimes')">可更新 ${esc(rt.latest_version)}</span>`
+              : `<span class="pill ok">已就绪</span>`)
+            : `<span class="pill warn">未安装</span>`;
+          return `
           <div class="discovered-row" style="padding:9px 12px;">
             <div>
               <strong>${esc(rt.display_name)}</strong>
               <span class="muted" style="margin-left:6px;">${esc(rt.version || '未安装')}</span>
             </div>
-            <span class="pill ${rt.installed ? 'ok' : 'warn'}">${rt.installed ? '已就绪' : '未安装'}</span>
+            ${pillHtml}
           </div>
-        `).join('');
+        `;
+        }).join('');
       }
     }
 
@@ -6683,6 +6821,54 @@
     }
 
     /* ═══════════════ 视图 4：CLI 运行时 ═══════════════ */
+    function syncRuntimeCheckConfigUI() {
+      if (state.runtimeConfigLoadedOnce || !state.config?.runtime_check) return;
+      const rc = state.config.runtime_check;
+      const enabledEl = document.getElementById('runtime-check-enabled');
+      const intervalEl = document.getElementById('runtime-check-interval');
+      const mirrorEl = document.getElementById('runtime-check-mirror');
+      const proxyEl = document.getElementById('runtime-proxy-url');
+      if (enabledEl) enabledEl.checked = rc.enabled !== false;
+      if (intervalEl && rc.check_interval_sec) {
+        const val = String(rc.check_interval_sec);
+        if (![...intervalEl.options].some(o => o.value === val)) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = `每 ${Math.round(rc.check_interval_sec / 60)} 分钟`;
+          intervalEl.appendChild(opt);
+        }
+        intervalEl.value = val;
+      }
+      if (mirrorEl && rc.mirror) mirrorEl.value = rc.mirror;
+      if (proxyEl && rc.proxy_url && !proxyEl.value) proxyEl.value = rc.proxy_url;
+      state.runtimeConfigLoadedOnce = true;
+    }
+
+    async function saveRuntimeCheckConfig() {
+      const enabled = Boolean(document.getElementById('runtime-check-enabled')?.checked);
+      const intervalSec = Number(document.getElementById('runtime-check-interval')?.value || 21600);
+      const mirror = document.getElementById('runtime-check-mirror')?.value || 'npmmirror';
+      const proxyUrl = document.getElementById('runtime-proxy-url')?.value.trim() || '';
+      try {
+        const res = await apiJson('/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            runtime_check: {
+              enabled,
+              check_interval_sec: intervalSec,
+              mirror,
+              proxy_url: proxyUrl
+            }
+          })
+        });
+        if (res.config) state.config = res.config;
+        showFeedback('CLI 版本检查策略已保存', 'ok');
+      } catch (err) {
+        showFeedback(`保存检查策略失败: ${err.message}`, 'err');
+      }
+    }
+
     async function refreshRuntimes(manual = false) {
       try {
         const res = await apiJson('/api/runtimes');
@@ -6690,12 +6876,84 @@
         const list = res.runtimes || [];
         const installed = list.filter(r => r.installed).length;
         document.getElementById('cnt-runtimes').textContent = `${installed}/${list.length}`;
+        renderSidebarMeta();
+        renderGlobalAlerts();
         renderRuntimes();
         renderPlatformRuntimeChip();
         renderDashboard();
         if (manual) showFeedback('CLI 运行时检测已刷新', 'ok');
       } catch (err) {
         appendLog('检测 CLI 运行时失败', err.message);
+      }
+    }
+
+    async function checkRuntimeUpdates(manual = true) {
+      if (state.runtimeCheckRunning) return;
+      state.runtimeCheckRunning = true;
+      const btn = document.getElementById('btn-check-runtime-updates');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '检查中…';
+      }
+      const proxyUrl = document.getElementById('runtime-proxy-url')?.value.trim() || '';
+      const mirror = document.getElementById('runtime-check-mirror')?.value || 'npmmirror';
+      try {
+        const res = await apiJson('/api/runtimes/check-updates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mirror,
+            proxy_url: proxyUrl || undefined
+          })
+        });
+        state.runtimesReport = res;
+        const list = res.runtimes || [];
+        const installed = list.filter(r => r.installed).length;
+        document.getElementById('cnt-runtimes').textContent = `${installed}/${list.length}`;
+        renderRuntimes();
+        renderPlatformRuntimeChip();
+        renderDashboard();
+        await refreshAll(false, { skipAutoQuotas: true });
+
+        const updates = list.filter(r => r.installed && r.update_available);
+        const failed = list.filter(r => r.check_error);
+        if (manual) {
+          if (updates.length > 0) {
+            showFeedback(`发现 ${updates.length} 个 CLI 新版本：${updates.map(u => `${u.display_name} ${u.latest_version}`).join('、')}`, 'info');
+          } else if (failed.length > 0 && failed.length === list.length) {
+            showFeedback(`版本检查失败: ${failed[0].check_error}`, 'warn');
+          } else {
+            showFeedback('已安装的 CLI 运行时均为最新版本', 'ok');
+          }
+        }
+        appendLog('CLI 运行时版本检查完成', {
+          update_count: res.update_count || 0,
+          checked_at: res.last_update_check_at || ''
+        });
+      } catch (err) {
+        if (manual) showFeedback(`检查新版本失败: ${err.message}`, 'err');
+        appendLog('检查 CLI 新版本失败', err.message);
+      } finally {
+        state.runtimeCheckRunning = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '检查新版本';
+        }
+      }
+    }
+
+    async function updateAllRuntimes() {
+      const list = (state.runtimesReport?.runtimes || []).filter(r => r.installed && r.update_available);
+      if (!list.length) {
+        showFeedback('当前没有需要更新的 CLI 运行时', 'info');
+        return;
+      }
+      const mirror = document.getElementById('runtime-check-mirror')?.value || 'npmmirror';
+      for (const rt of list) {
+        const task = state.installTasks[rt.vendor];
+        if (String(task?.status || '').toLowerCase() === 'running') continue;
+        const targetMirror = rt.vendor === 'antigravity' ? 'official' : mirror;
+        void installRuntime(rt.vendor, targetMirror, 'update');
       }
     }
 
@@ -6707,7 +6965,35 @@
       pBadge.className = pNode.installed ? 'pill ok' : 'pill warn';
       pBadge.textContent = pNode.installed ? `便携 Node: ${pNode.version || 'v22'}` : '便携 Node: 按需自动下载';
 
+      const chkBadge = document.getElementById('runtime-check-status-badge');
+      if (chkBadge) {
+        if (report.last_update_check_at) {
+          chkBadge.className = (report.update_count || 0) > 0 ? 'pill blue' : 'pill ok';
+          chkBadge.textContent = `上次检查: ${formatMonthDayTime(report.last_update_check_at)}`;
+        } else {
+          chkBadge.className = 'pill muted';
+          chkBadge.textContent = '版本检查: 等待后台检查';
+        }
+      }
+
       const list = report.runtimes || [];
+      const updatable = list.filter(r => r.installed && r.update_available && r.latest_version);
+      const updNotice = document.getElementById('runtimes-update-notice');
+      const updNoticeText = document.getElementById('runtimes-update-notice-text');
+      const updAllBtn = document.getElementById('btn-update-all-runtimes');
+      if (updNotice && updNoticeText) {
+        if (updatable.length > 0) {
+          updNoticeText.textContent = `检测到 ${updatable.length} 个已安装的 CLI 运行时有新版本可更新：${updatable.map(r => `${r.display_name} (${r.version} → ${r.latest_version})`).join('、')}`;
+          updNotice.style.display = 'flex';
+          if (updAllBtn) {
+            const anyRunning = updatable.some(r => String(state.installTasks[r.vendor]?.status || '').toLowerCase() === 'running');
+            updAllBtn.disabled = anyRunning;
+          }
+        } else {
+          updNotice.style.display = 'none';
+        }
+      }
+
       const grid = document.getElementById('runtimes-grid');
       grid.innerHTML = list.map(rt => {
         const task = state.installTasks[rt.vendor];
@@ -6716,14 +7002,18 @@
         const action = rt.installed ? 'update' : 'install';
         const verb = rt.installed ? '更新' : '安装';
         const uninstalling = busy && task?.action === 'uninstall';
+        const hasUpdate = Boolean(rt.installed && rt.update_available && rt.latest_version);
 
         let btns = '';
         if (rt.vendor === 'antigravity') {
-          btns = `<button type="button" class="btn primary sm" ${busy ? 'disabled' : ''} onclick="installRuntime('${esc(rt.vendor)}','official','${action}')">${busy && !uninstalling ? verb + '中…' : (rt.installed ? '更新到最新版' : '官方脚本一键安装')}</button>`;
+          const agyLabel = rt.installed ? (hasUpdate ? `更新到 ${rt.latest_version}` : '更新到最新版') : '官方脚本一键安装';
+          btns = `<button type="button" class="btn primary sm" ${busy ? 'disabled' : ''} onclick="installRuntime('${esc(rt.vendor)}','official','${action}')">${busy && !uninstalling ? verb + '中…' : esc(agyLabel)}</button>`;
         } else {
+          const mirrorLabel = rt.installed ? (hasUpdate ? `国内镜像更新到 ${rt.latest_version}` : '国内镜像更新') : '国内镜像安装';
+          const officialLabel = rt.installed ? (hasUpdate ? `官方源更新到 ${rt.latest_version}` : '官方源更新') : '官方源安装';
           btns = `
-            <button type="button" class="btn primary sm" ${busy ? 'disabled' : ''} onclick="installRuntime('${esc(rt.vendor)}','npmmirror','${action}')">${busy && !uninstalling && task?.mirror === 'npmmirror' ? verb + '中…' : (rt.installed ? '国内镜像更新' : '国内镜像安装')}</button>
-            <button type="button" class="btn sm" ${busy ? 'disabled' : ''} onclick="installRuntime('${esc(rt.vendor)}','official','${action}')">${busy && !uninstalling && task?.mirror === 'official' ? verb + '中…' : (rt.installed ? '官方源更新' : '官方源安装')}</button>
+            <button type="button" class="btn primary sm" ${busy ? 'disabled' : ''} onclick="installRuntime('${esc(rt.vendor)}','npmmirror','${action}')">${busy && !uninstalling && task?.mirror === 'npmmirror' ? verb + '中…' : esc(mirrorLabel)}</button>
+            <button type="button" class="btn sm" ${busy ? 'disabled' : ''} onclick="installRuntime('${esc(rt.vendor)}','official','${action}')">${busy && !uninstalling && task?.mirror === 'official' ? verb + '中…' : esc(officialLabel)}</button>
           `;
         }
         if (rt.installed) {
@@ -6744,14 +7034,32 @@
           taskHtml = `<div style="display:flex;flex-direction:column;gap:6px;"><span class="pill ${cls || 'blue'}">${esc(msg)}</span>${logs}</div>`;
         }
 
+        let verMetaHtml = '';
+        if (hasUpdate) {
+          verMetaHtml = `<div style="font-size:12px;color:var(--primary);font-weight:600;">发现新版本: ${esc(rt.latest_version)}${rt.checked_at ? ` · 检查于 ${esc(formatMonthDayTime(rt.checked_at))}` : ''}</div>`;
+        } else if (rt.latest_version) {
+          verMetaHtml = `<div class="muted" style="font-size:12px;">最新可用版本: ${esc(rt.latest_version)}${rt.checked_at ? ` · 检查于 ${esc(formatMonthDayTime(rt.checked_at))}` : ''}</div>`;
+        } else if (rt.check_error) {
+          verMetaHtml = `<div style="font-size:12px;color:var(--warn);">版本检查失败: ${esc(rt.check_error)}</div>`;
+        } else {
+          verMetaHtml = `<div class="muted" style="font-size:12px;">尚未检查上游最新版本</div>`;
+        }
+
+        const statusBadges = hasUpdate
+          ? `<div class="row-flex" style="gap:6px;"><span class="pill ok">${esc(rt.version || '已安装')}</span><span class="pill blue">可更新</span></div>`
+          : (rt.installed && rt.latest_version && !rt.check_error
+            ? `<div class="row-flex" style="gap:6px;"><span class="pill ok">${esc(rt.version || '已安装')}</span><span class="pill muted">最新</span></div>`
+            : `<span class="pill ${rt.installed ? 'ok' : 'warn'}">${rt.installed ? esc(rt.version || '已安装') : '未安装'}</span>`);
+
         return `
-          <div class="runtime-card">
+          <div class="runtime-card" style="${hasUpdate ? 'border-color:rgba(var(--primary-rgb),0.45);' : ''}">
             <div class="row-flex" style="justify-content:space-between;">
               <strong>${esc(rt.display_name)}</strong>
-              <span class="pill ${rt.installed ? 'ok' : 'warn'}">${rt.installed ? esc(rt.version || '已安装') : '未安装'}</span>
+              ${statusBadges}
             </div>
             <div class="muted" style="word-break:break-all;"><code>${esc(rt.package_or_url)}</code></div>
             <div class="muted" style="word-break:break-all;"><code>${esc(rt.binary_path || rt.install_dir || '-')}</code></div>
+            ${verMetaHtml}
             <div class="row-flex" style="margin-top:auto;">${btns}</div>
             ${taskHtml}
           </div>
@@ -6789,7 +7097,7 @@
               clearInterval(state.installTimers[vendor]);
               delete state.installTimers[vendor];
               showFeedback(st === 'succeeded' ? `${vendor} ${verb}完成` : `${vendor} ${verb}失败: ${latest.error || ''}`, st === 'succeeded' ? 'ok' : 'err');
-              await Promise.all([refreshRuntimes(), discoverLocal(false, true)]);
+              await Promise.all([refreshRuntimes(), discoverLocal(false, true), refreshAll(false, { skipAutoQuotas: true })]);
             }
           } catch {
             clearInterval(state.installTimers[vendor]);
@@ -8693,6 +9001,7 @@
         const res = await apiJson('/api/reload', { method: 'POST' });
         state.cfgLoadedOnce = false;
         state.infLoadedOnce = false;
+        state.runtimeConfigLoadedOnce = false;
         showFeedback('配置热重载完成', 'ok');
         appendLog('配置热重载', res);
         await refreshAll();

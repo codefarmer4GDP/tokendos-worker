@@ -353,3 +353,46 @@ func TestUsageConfigDefaultsAndResolvePath(t *testing.T) {
 		t.Fatalf("expected negative retention_days validation error")
 	}
 }
+
+func TestRuntimeCheckConfigDefaultsAndValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "accounts.yaml")
+
+	cfg := &WorkerConfig{WorkerID: "w-rtcheck"}
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !loaded.RuntimeCheck.EffectiveEnabled() {
+		t.Fatalf("expected runtime_check.enabled default true")
+	}
+	if loaded.RuntimeCheck.EffectiveIntervalSec() != DefaultRuntimeCheckIntervalSec {
+		t.Fatalf("expected default check_interval_sec=%d, got %d", DefaultRuntimeCheckIntervalSec, loaded.RuntimeCheck.EffectiveIntervalSec())
+	}
+	if loaded.RuntimeCheck.EffectiveMirror() != "npmmirror" {
+		t.Fatalf("expected default mirror npmmirror, got %q", loaded.RuntimeCheck.EffectiveMirror())
+	}
+
+	badMirror := &WorkerConfig{
+		WorkerID: "w-bad-mirror",
+		RuntimeCheck: RuntimeCheckConfig{
+			Mirror: "invalid-mirror",
+		},
+	}
+	if err := badMirror.Validate(); err == nil {
+		t.Fatalf("expected invalid runtime_check.mirror to fail validation")
+	}
+
+	badProxy := &WorkerConfig{
+		WorkerID: "w-bad-proxy",
+		RuntimeCheck: RuntimeCheckConfig{
+			ProxyURL: "not a proxy url",
+		},
+	}
+	if err := badProxy.Validate(); err == nil {
+		t.Fatalf("expected invalid runtime_check.proxy_url to fail validation")
+	}
+}

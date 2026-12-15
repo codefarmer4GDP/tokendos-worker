@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -312,6 +313,38 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var errUnsupportedEncoding = errors.New("unsupported request Content-Encoding")
+
+// Bound both the wire bytes (including chunked uploads) and the expanded JSON.
+// Read to EOF to validate the gzip trailer before dispatching any inference.
+func readInferenceBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	wire := http.MaxBytesReader(w, r.Body, maxBytes)
+	if len(r.Header.Values("Content-Encoding")) > 1 {
+		return nil, errUnsupportedEncoding
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+		return io.ReadAll(wire)
+	case "gzip":
+		gz, err := gzip.NewReader(wire)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		body, err := io.ReadAll(http.MaxBytesReader(w, gz, maxBytes))
+		if err == nil {
+			// Even a later model/JSON error must not trigger a second uncompressed inference.
+			w.Header().Set("X-TokenDos-Request-Decoded", "gzip")
+			r.Header.Del("Content-Encoding")
+			r.Header.Del("Content-Length")
+			r.ContentLength = int64(len(body))
+		}
+		return body, err
+	default:
+		return nil, errUnsupportedEncoding
+	}
+}
+
 func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -326,9 +359,13 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 			maxBytes = config.DefaultMaxBodyBytes
 		}
 
-		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-		rawBody, err := io.ReadAll(r.Body)
+		rawBody, err := readInferenceBody(w, r, maxBytes)
 		if err != nil {
+			if errors.Is(err, errUnsupportedEncoding) {
+				w.Header().Set("Accept-Encoding", "gzip, identity")
+				writeProtocolError(w, ingressProto, http.StatusUnsupportedMediaType, "invalid_request_error", err.Error())
+				return
+			}
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				writeProtocolError(w, ingressProto, http.StatusRequestEntityTooLarge, "invalid_request_error", "Request body exceeds max_body_bytes limit")

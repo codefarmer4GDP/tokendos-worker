@@ -185,6 +185,7 @@ func runCmd(args []string) error {
 		return err
 	}
 	adm.StartBackgroundQuotaSync(ctx)
+	adm.StartBackgroundRuntimeUpdateCheck(ctx)
 
 	fmt.Printf("🚀 TokenDos Worker v%s 已启动 (worker_id=%s)\n", dispatch.WorkerVersion, cfg.WorkerID)
 	if strings.TrimSpace(*adminToken) != "" {

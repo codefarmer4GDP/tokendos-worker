@@ -170,15 +170,19 @@ func InjectExtraPath(env []string, extraPathDir string) []string {
 
 // RuntimeEntry 单个终端运行时检测状态（严格对齐契约 C1.1）
 type RuntimeEntry struct {
-	Vendor       string `json:"vendor"`
-	DisplayName  string `json:"display_name"`
-	EngineType   string `json:"engine_type"`
-	Installed    bool   `json:"installed"`
-	Version      string `json:"version"`
-	BinaryPath   string `json:"binary_path"`
-	Source       string `json:"source"` // "managed" | "system" | "custom" | ""
-	InstallDir   string `json:"install_dir"`
-	PackageOrURL string `json:"package_or_url"`
+	Vendor          string `json:"vendor"`
+	DisplayName     string `json:"display_name"`
+	EngineType      string `json:"engine_type"`
+	Installed       bool   `json:"installed"`
+	Version         string `json:"version"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available,omitempty"`
+	CheckedAt       string `json:"checked_at,omitempty"`
+	CheckError      string `json:"check_error,omitempty"`
+	BinaryPath      string `json:"binary_path"`
+	Source          string `json:"source"` // "managed" | "system" | "custom" | ""
+	InstallDir      string `json:"install_dir"`
+	PackageOrURL    string `json:"package_or_url"`
 }
 
 // PortableNodeStatus 便携版 Node.js 状态
@@ -190,8 +194,11 @@ type PortableNodeStatus struct {
 
 // RuntimesReport 所有供应方终端运行时与便携 Node 检测报告（严格对齐契约 C1.1）
 type RuntimesReport struct {
-	Runtimes     []RuntimeEntry     `json:"runtimes"`
-	PortableNode PortableNodeStatus `json:"portable_node"`
+	Runtimes               []RuntimeEntry     `json:"runtimes"`
+	PortableNode           PortableNodeStatus `json:"portable_node"`
+	UpdateCount            int                `json:"update_count,omitempty"`
+	LastUpdateCheckAt      string             `json:"last_update_check_at,omitempty"`
+	UpdateCheckIntervalSec int                `json:"update_check_interval_sec,omitempty"`
 }
 
 // InstallRequest 终端运行时一键安装/更新/卸载请求参数
@@ -1150,11 +1157,12 @@ func (t *installTask) snapshot() InstallTaskSnapshot {
 
 // InstallManager 管理终端运行时的异步安装任务与实时日志查询
 type InstallManager struct {
-	mu      sync.RWMutex
-	tasks   map[string]*installTask
-	seq     atomic.Uint64
-	runner  InstallRunnerFunc
-	timeout time.Duration
+	mu          sync.RWMutex
+	tasks       map[string]*installTask
+	seq         atomic.Uint64
+	runner      InstallRunnerFunc
+	onCompleted func(InstallTaskSnapshot)
+	timeout     time.Duration
 }
 
 func NewInstallManager() *InstallManager {
@@ -1174,6 +1182,13 @@ func (m *InstallManager) SetInstallRunner(fn InstallRunnerFunc) {
 	} else {
 		m.runner = Install
 	}
+}
+
+// SetOnCompleted 注册异步安装/更新/卸载任务结束回调
+func (m *InstallManager) SetOnCompleted(fn func(InstallTaskSnapshot)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onCompleted = fn
 }
 
 // StartInstall 启动异步终端安装/更新/卸载任务并立即返回任务快照
@@ -1202,6 +1217,7 @@ func (m *InstallManager) StartInstall(req InstallRequest) (InstallTaskSnapshot, 
 
 	m.mu.RLock()
 	runner := m.runner
+	onCompleted := m.onCompleted
 	timeout := m.timeout
 	m.mu.RUnlock()
 
@@ -1243,6 +1259,9 @@ func (m *InstallManager) StartInstall(req InstallRequest) (InstallTaskSnapshot, 
 			t.logs = append(t.logs, fmt.Sprintf("✔ %s任务完成", verb))
 		}
 		t.mu.Unlock()
+		if onCompleted != nil {
+			onCompleted(t.snapshot())
+		}
 	}()
 
 	return t.snapshot(), nil

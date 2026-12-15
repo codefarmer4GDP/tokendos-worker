@@ -36,9 +36,11 @@ const (
 	agyProcModeStreamJSON = "stream-json"
 	agyProcModeACP        = "acp"
 
-	acpImageFetchTimeout  = 20 * time.Second
-	acpHandshakeTimeout   = 25 * time.Second
-	acpRPCCleanupGrace    = 300 * time.Millisecond
+	acpImageFetchTimeout        = 20 * time.Second
+	acpHandshakeTimeout         = 25 * time.Second
+	acpRPCCleanupGrace          = 300 * time.Millisecond
+	defaultACPFirstFrameTimeout = 60 * time.Second
+	defaultACPLogPollInterval   = 200 * time.Millisecond
 	acpExecutorErrPrefix1 = "\n⚠ agent executor error:"
 	acpExecutorErrPrefix2 = "⚠ agent executor error:"
 	acpExecutorErrPrefix3 = "\r\n⚠ agent executor error:"
@@ -202,14 +204,29 @@ type acpProcHandle struct {
 	stdinMu      sync.Mutex
 	stdinGone    bool
 	exitCh       chan struct{}
+	pid          int
+	logDir       string
+	logMu        sync.Mutex
+	logPath      string
 	authFP       string
 	proxy        string
 	credEpoch    uint64
 	authFailed   atomic.Bool
+	fastFailed   atomic.Bool
 	startedAt    time.Time
 	sessionCount atomic.Int32
 	idleSince    time.Time
 	owner        atomic.Pointer[agySession]
+}
+
+func (h *acpProcHandle) reusableBase(curAuthFP, curProxy string, curCredEpoch uint64) bool {
+	return h != nil &&
+		h.alive() &&
+		!h.authFailed.Load() &&
+		!h.fastFailed.Load() &&
+		h.authFP == curAuthFP &&
+		h.proxy == curProxy &&
+		h.credEpoch == curCredEpoch
 }
 
 func (h *acpProcHandle) shouldRecycle(now time.Time, maxAge time.Duration, maxSessions int32) bool {
@@ -735,7 +752,7 @@ func (e *Engine) putWarmACPProc(proc *acpProcHandle, idleSince time.Time) {
 	maxWarm, idleTTL, maxAge, maxSessions := e.warmACPLimitsLocked()
 	kept := e.idleACPProcs[:0]
 	for _, p := range e.idleACPProcs {
-		if p == nil || !p.alive() || p.authFailed.Load() || p.authFP != curAuthFP || p.proxy != curProxy || p.credEpoch != curCredEpoch || (!p.idleSince.IsZero() && now.Sub(p.idleSince) >= idleTTL) || p.shouldRecycle(now, maxAge, maxSessions) {
+		if p == nil || !p.reusableBase(curAuthFP, curProxy, curCredEpoch) || (!p.idleSince.IsZero() && now.Sub(p.idleSince) >= idleTTL) || p.shouldRecycle(now, maxAge, maxSessions) {
 			if p != nil {
 				toClose = append(toClose, p)
 			}
@@ -746,8 +763,7 @@ func (e *Engine) putWarmACPProc(proc *acpProcHandle, idleSince time.Time) {
 	e.idleACPProcs = kept
 
 	accepted := false
-	eligible := !e.closed && maxWarm > 0 && proc.alive() && !proc.authFailed.Load() &&
-		proc.authFP == curAuthFP && proc.proxy == curProxy && proc.credEpoch == curCredEpoch &&
+	eligible := !e.closed && maxWarm > 0 && proc.reusableBase(curAuthFP, curProxy, curCredEpoch) &&
 		now.Sub(idleSince) < idleTTL && !proc.shouldRecycle(now, maxAge, maxSessions)
 	if eligible {
 		if len(e.idleACPProcs) >= maxWarm {
@@ -797,7 +813,7 @@ func (e *Engine) acquireWarmACPProc(curAuthFP, curProxy string, curCredEpoch uin
 		if p == nil {
 			continue
 		}
-		if !p.alive() || p.authFailed.Load() || p.authFP != curAuthFP || p.proxy != curProxy || p.credEpoch != curCredEpoch || (!p.idleSince.IsZero() && now.Sub(p.idleSince) >= idleTTL) || p.shouldRecycle(now, maxAge, maxSessions) {
+		if !p.reusableBase(curAuthFP, curProxy, curCredEpoch) || (!p.idleSince.IsZero() && now.Sub(p.idleSince) >= idleTTL) || p.shouldRecycle(now, maxAge, maxSessions) {
 			stale = append(stale, p)
 			continue
 		}
@@ -932,7 +948,7 @@ func (s *agySession) detachReusableACPProc() (*acpProcHandle, time.Time) {
 	}
 	proc := s.acpProc
 	lastUsed := s.lastUsedAt
-	if !proc.alive() || proc.authFailed.Load() {
+	if !proc.alive() || proc.authFailed.Load() || proc.fastFailed.Load() {
 		return nil, time.Time{}
 	}
 	s.clearAttachedACPFieldsLocked()
@@ -973,7 +989,7 @@ func (s *agySession) borrowIdleNoToolsACPProc(curAuthFP, curProxy string, curCre
 		proc.owner.CompareAndSwap(s, nil)
 		return nil, proc
 	}
-	if proc.authFailed.Load() || proc.authFP != curAuthFP || proc.proxy != curProxy || proc.credEpoch != curCredEpoch || !proc.alive() {
+	if !proc.reusableBase(curAuthFP, curProxy, curCredEpoch) {
 		return nil, nil
 	}
 	s.clearAttachedACPFieldsLocked()
@@ -1142,16 +1158,24 @@ func (e *Engine) inferACP(
 
 	sess.mu.Lock()
 	sess.activeRound = round
+	proc := sess.acpProc
 	sess.mu.Unlock()
 
 	log.Printf("[agy-acp:%s] req=%s conv=%.12s sess=%s mode=%s reason=%q model=%s/%s clean=%v warm=%v restarted=%v tools=%d blocks=%d",
 		e.slotSnapshot().SlotID, req.RequestID, sess.convKey, sess.id, match.Mode, match.DivergedReason, resolvedModel, resolvedEffort, needCleanProcess, warmAdopted, restarted, len(req.Tools), len(promptBlocks))
 
+	logCursor := captureACPLogCursor(proc)
 	if err := sess.sendACPPrompt(round, promptBlocks); err != nil {
 		return err
 	}
 
+	stopWatchdog := e.startACPPreFirstFrameWatchdog(ctx, sess, round, proc, logCursor)
 	err = sess.waitRound(ctx, round)
+	stopWatchdog()
+	if proc != nil && proc.fastFailed.Load() {
+		sess.detachACPProcIfMatches(proc)
+		go proc.forceClose()
+	}
 	if err != nil && errors.Is(err, context.Canceled) {
 		sess.sendACPCancel()
 	}
@@ -1546,7 +1570,7 @@ func (s *agySession) ensureACPProcess(ctx context.Context, model, effort string,
 	s.engine.mu.Unlock()
 
 	s.mu.Lock()
-	reuseCurrent := !forceRestart && !s.forceAuthRestart && s.procRunning && s.procMode == agyProcModeACP && s.acpProc != nil && s.acpProc.alive() && !s.acpProc.authFailed.Load() && s.procAgyAuthFP == curAuthFP && s.procProxy == curProxy && s.procCredEpoch == curCredEpoch
+	reuseCurrent := !forceRestart && !s.forceAuthRestart && s.procRunning && s.procMode == agyProcModeACP && s.acpProc.reusableBase(curAuthFP, curProxy, curCredEpoch)
 	if reuseCurrent && s.acpSessionID == "" && s.acpProc.shouldRecycle(time.Now(), warmMaxAge, warmMaxSessions) {
 		reuseCurrent = false
 	}
@@ -1631,11 +1655,17 @@ func (s *agySession) ensureACPProcess(ctx context.Context, model, effort string,
 		return false, false, fmt.Errorf("antigravity: 启动 ACP 常驻进程失败: %w", err)
 	}
 
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
 	procExitCh := make(chan struct{})
 	proc := &acpProcHandle{
 		cmd:       cmd,
 		stdin:     stdin,
 		exitCh:    procExitCh,
+		pid:       pid,
+		logDir:    resolveACPLogDir(cmd.Env, acpArgs),
 		authFP:    curAuthFP,
 		proxy:     curProxy,
 		credEpoch: curCredEpoch,
@@ -2547,6 +2577,7 @@ func (s *agySession) handleACPSessionUpdate(rawParams json.RawMessage) {
 		}
 		round.mu.Lock()
 		if !round.settled {
+			round.markACPFirstFrameSeenLocked()
 			_ = round.emit(&edgepb.CanonicalEvent{
 				RequestID: round.requestID,
 				Seq:       round.nextSeqLocked(),
@@ -2583,6 +2614,7 @@ func (s *agySession) emitACPTextWithStopFilterLocked(round *agyRound, textChunk 
 		round.mu.Unlock()
 		return
 	}
+	round.markACPFirstFrameSeenLocked()
 	textOut := textChunk
 	var hitStop bool
 	if round.stopFilter.HasStops() {
@@ -2782,6 +2814,416 @@ func (s *agySession) emitACPErrorLocked(round *agyRound, errMsg string) {
 	case round.doneCh <- nil:
 	default:
 	}
+}
+
+type acpLogCursor struct {
+	path   string
+	offset int64
+	tail   string
+}
+
+func resolveACPLogDir(env []string, cliArgs []string) string {
+	var homeDir, geminiDir, appDataDir string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "HOME=") {
+			homeDir = strings.TrimSpace(strings.TrimPrefix(kv, "HOME="))
+			break
+		}
+	}
+	for i := 0; i < len(cliArgs); i++ {
+		arg := strings.TrimSpace(cliArgs[i])
+		nextVal := ""
+		if i+1 < len(cliArgs) {
+			nextVal = strings.TrimSpace(cliArgs[i+1])
+		}
+		switch {
+		case strings.HasPrefix(arg, "--gemini-dir="):
+			geminiDir = strings.TrimSpace(strings.TrimPrefix(arg, "--gemini-dir="))
+		case arg == "--gemini-dir" && nextVal != "":
+			geminiDir = nextVal
+			i++
+		case strings.HasPrefix(arg, "--app-data-dir="):
+			appDataDir = strings.TrimSpace(strings.TrimPrefix(arg, "--app-data-dir="))
+		case (arg == "--app-data-dir" || arg == "--app_data_dir") && nextVal != "":
+			appDataDir = nextVal
+			i++
+		case strings.HasPrefix(arg, "--app_data_dir="):
+			appDataDir = strings.TrimSpace(strings.TrimPrefix(arg, "--app_data_dir="))
+		}
+	}
+	if geminiDir != "" {
+		return filepath.Join(geminiDir, "antigravity-cli", "log")
+	}
+	if appDataDir != "" {
+		return filepath.Join(appDataDir, "antigravity-cli", "log")
+	}
+	if homeDir == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			homeDir = h
+		}
+	}
+	if homeDir == "" {
+		return ""
+	}
+	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "log")
+}
+
+func (h *acpProcHandle) findLogPath() string {
+	if h == nil || h.pid <= 0 || h.logDir == "" {
+		return ""
+	}
+	h.logMu.Lock()
+	cached := h.logPath
+	h.logMu.Unlock()
+	if cached != "" {
+		if st, err := os.Stat(cached); err == nil && !st.IsDir() {
+			return cached
+		}
+	}
+	pattern := filepath.Join(h.logDir, fmt.Sprintf("acp-server-*-%d.log", h.pid))
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	best := matches[0]
+	var bestMod time.Time
+	if st, err := os.Stat(best); err == nil {
+		bestMod = st.ModTime()
+	}
+	for _, m := range matches[1:] {
+		if st, err := os.Stat(m); err == nil {
+			if st.ModTime().After(bestMod) || (st.ModTime().Equal(bestMod) && m > best) {
+				best = m
+				bestMod = st.ModTime()
+			}
+		}
+	}
+	h.logMu.Lock()
+	h.logPath = best
+	h.logMu.Unlock()
+	return best
+}
+
+func captureACPLogCursor(proc *acpProcHandle) acpLogCursor {
+	path := proc.findLogPath()
+	if path == "" {
+		return acpLogCursor{}
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return acpLogCursor{}
+	}
+	return acpLogCursor{
+		path:   path,
+		offset: st.Size(),
+	}
+}
+
+func readNewACPLogLines(proc *acpProcHandle, cursor *acpLogCursor) []string {
+	if proc == nil || cursor == nil {
+		return nil
+	}
+	path := cursor.path
+	if path == "" {
+		path = proc.findLogPath()
+		if path == "" {
+			return nil
+		}
+		cursor.path = path
+		cursor.offset = 0
+		cursor.tail = ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	size := st.Size()
+	if size < cursor.offset {
+		cursor.offset = 0
+		cursor.tail = ""
+	}
+	if size == cursor.offset {
+		return nil
+	}
+	if _, err := f.Seek(cursor.offset, io.SeekStart); err != nil {
+		return nil
+	}
+
+	const maxChunk = 512 * 1024
+	toRead := size - cursor.offset
+	if toRead > maxChunk {
+		toRead = maxChunk
+	}
+	buf := make([]byte, toRead)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		if n <= 0 {
+			return nil
+		}
+	}
+	buf = buf[:n]
+	cursor.offset += int64(n)
+
+	combined := cursor.tail + string(buf)
+	parts := strings.Split(combined, "\n")
+	if len(parts) == 0 {
+		return nil
+	}
+	last := parts[len(parts)-1]
+	lines := parts[:len(parts)-1]
+	if last != "" {
+		if _, fast := inspectACPLogLine(last); fast {
+			lines = append(lines, last)
+			cursor.tail = ""
+		} else {
+			if len(last) > 8192 {
+				last = last[len(last)-4096:]
+			}
+			cursor.tail = last
+		}
+	} else {
+		cursor.tail = ""
+	}
+	return lines
+}
+
+func parseACPRetryHint(lower string) (retrySec float64, attempt int) {
+	if idx := strings.Index(lower, "retrying in "); idx >= 0 {
+		rest := strings.TrimSpace(lower[idx+len("retrying in "):])
+		end := 0
+		for end < len(rest) && ((rest[end] >= '0' && rest[end] <= '9') || rest[end] == '.') {
+			end++
+		}
+		if end > 0 {
+			if v, err := strconv.ParseFloat(rest[:end], 64); err == nil {
+				unit := strings.TrimSpace(rest[end:])
+				switch {
+				case strings.HasPrefix(unit, "ms"):
+					retrySec = v / 1000.0
+				case strings.HasPrefix(unit, "min") || unit == "m" || strings.HasPrefix(unit, "m ") || strings.HasPrefix(unit, "m)"):
+					retrySec = v * 60.0
+				default:
+					retrySec = v
+				}
+			}
+		}
+	}
+	if idx := strings.Index(lower, "attempt "); idx >= 0 {
+		rest := strings.TrimSpace(lower[idx+len("attempt "):])
+		end := 0
+		for end < len(rest) && (rest[end] >= '0' && rest[end] <= '9') {
+			end++
+		}
+		if end > 0 {
+			if a, err := strconv.Atoi(rest[:end]); err == nil {
+				attempt = a
+			}
+		}
+	}
+	return retrySec, attempt
+}
+
+func inspectACPLogLine(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	retrySec, attempt := parseACPRetryHint(lower)
+	isRetry := strings.Contains(lower, "retrying in ") && (retrySec > 0 || attempt > 0)
+	isErr := strings.Contains(lower, "agent executor error") ||
+		strings.Contains(lower, "transport error") ||
+		strings.Contains(lower, "failed to") ||
+		strings.Contains(lower, "error:")
+	if !isRetry && !isErr {
+		return "", false
+	}
+
+	is429 := strings.Contains(lower, "http 429") ||
+		strings.Contains(lower, "code 429") ||
+		strings.Contains(lower, "status 429") ||
+		strings.Contains(lower, "(429") ||
+		strings.Contains(lower, " 429 ") ||
+		strings.Contains(lower, "resourceexhausted") ||
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "resource has been exhausted") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "rate limit")
+
+	summary := trimmed
+	if len(summary) > 280 {
+		summary = summary[:280] + "..."
+	}
+
+	if is429 {
+		if attempt > 0 || retrySec > 0 {
+			return fmt.Sprintf("HTTP 429 RESOURCE_EXHAUSTED: Antigravity CLI 上游限流触发内部退避重试 (attempt=%d retrying=%.1fs): %s", attempt, retrySec, summary), true
+		}
+		return fmt.Sprintf("HTTP 429 RESOURCE_EXHAUSTED: Antigravity CLI 上游限流: %s", summary), true
+	}
+
+	if isRetry && (attempt >= 2 || retrySec >= 8.0) {
+		return fmt.Sprintf("503 Service Unavailable: Antigravity CLI 上游持续异常触发内部退避重试 (attempt=%d retrying=%.1fs): %s", attempt, retrySec, summary), true
+	}
+
+	return "", false
+}
+
+func (e *Engine) acpPreFirstFrameLimitsLocked() (firstFrameTimeout, logPoll time.Duration) {
+	firstFrameTimeout = e.acpFirstFrameTimeout
+	logPoll = e.acpLogPollInterval
+	if firstFrameTimeout <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("TOKENDOS_AGY_ACP_FIRST_FRAME_TIMEOUT_SEC")); raw != "" {
+			if sec, err := strconv.ParseFloat(raw, 64); err == nil && sec > 0 {
+				firstFrameTimeout = time.Duration(sec * float64(time.Second))
+			} else if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+				firstFrameTimeout = d
+			}
+		}
+	}
+	if firstFrameTimeout <= 0 {
+		firstFrameTimeout = defaultACPFirstFrameTimeout
+	}
+	if logPoll <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("TOKENDOS_AGY_ACP_LOG_POLL_MS")); raw != "" {
+			if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+				logPoll = time.Duration(ms) * time.Millisecond
+			}
+		}
+	}
+	if logPoll <= 0 {
+		logPoll = defaultACPLogPollInterval
+	}
+	return firstFrameTimeout, logPoll
+}
+
+func (s *agySession) detachACPProcIfMatches(proc *acpProcHandle) {
+	if s == nil || proc == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.acpProc != proc {
+		s.mu.Unlock()
+		return
+	}
+	s.clearAttachedACPFieldsLocked()
+	s.dispatchedPending = make(map[string]*pendingMCPTool)
+	s.queuedTools = nil
+	s.mu.Unlock()
+	proc.owner.CompareAndSwap(s, nil)
+}
+
+func (s *agySession) tripACPFastFail(round *agyRound, proc *acpProcHandle, errMsg string) {
+	if s == nil || round == nil {
+		return
+	}
+	slotID := s.engine.slotSnapshot().SlotID
+	pid := 0
+	if proc != nil {
+		pid = proc.pid
+	}
+
+	round.mu.Lock()
+	if round.settled || round.acpFirstFrameSeen {
+		round.mu.Unlock()
+		return
+	}
+	round.settled = true
+	if round.debounceTimer != nil {
+		round.debounceTimer.Stop()
+		round.debounceTimer = nil
+	}
+	if proc != nil {
+		proc.fastFailed.Store(true)
+	}
+	log.Printf("[agy-acp:%s] req=%s conv=%.12s sess=%s FAST_FAIL pid=%d msg=%s",
+		slotID, round.requestID, s.convKey, s.id, pid, errMsg)
+	s.emitACPErrorLocked(round, errMsg)
+}
+
+func (e *Engine) startACPPreFirstFrameWatchdog(
+	ctx context.Context,
+	sess *agySession,
+	round *agyRound,
+	proc *acpProcHandle,
+	cursor acpLogCursor,
+) func() {
+	if e == nil || sess == nil || round == nil {
+		return func() {}
+	}
+	round.mu.Lock()
+	alreadyDone := round.settled || round.acpFirstFrameSeen
+	round.mu.Unlock()
+	if alreadyDone {
+		return func() {}
+	}
+
+	e.mu.Lock()
+	firstFrameTimeout, pollInterval := e.acpPreFirstFrameLimitsLocked()
+	e.mu.Unlock()
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() { close(stopCh) })
+	}
+
+	var procExitCh <-chan struct{}
+	if proc != nil {
+		procExitCh = proc.exitCh
+	}
+
+	go func() {
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		timer := time.NewTimer(firstFrameTimeout)
+		defer timer.Stop()
+
+		checkLogs := func() bool {
+			if proc == nil {
+				return false
+			}
+			for _, line := range readNewACPLogLines(proc, &cursor) {
+				if errMsg, fast := inspectACPLogLine(line); fast {
+					sess.tripACPFastFail(round, proc, errMsg)
+					return true
+				}
+			}
+			return false
+		}
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-round.acpFirstFrameCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-procExitCh:
+				return
+			case <-ticker.C:
+				if checkLogs() {
+					return
+				}
+			case <-timer.C:
+				if checkLogs() {
+					return
+				}
+				sess.tripACPFastFail(round, proc, fmt.Sprintf("503 Service Unavailable: Antigravity CLI 超过 %s 未返回首帧响应，已触发首帧超时熔断", firstFrameTimeout))
+				return
+			}
+		}
+	}()
+
+	return stop
 }
 
 func (s *agySession) finalizeACPUsage(round *agyRound, u *acpPromptUsage) *edgepb.UsageReceipt {

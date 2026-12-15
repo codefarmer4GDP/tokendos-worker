@@ -13,6 +13,13 @@ usage:
   db_path: ""
   retention_days: 90
 
+# CLI 运行时（Codex / Claude Code / Antigravity）后台定时新版本检查配置（可选，默认每 6 小时检查一次并仅在 Web 管理台提示）
+runtime_check:
+  enabled: true
+  check_interval_sec: 21600
+  mirror: "npmmirror"
+  proxy_url: ""
+
 # 对外提供 OpenAI / Anthropic 兼容 HTTP 推理端点（至少存在 1 把启用中的 api_key 时才启动监听）
 inference:
   enabled: true

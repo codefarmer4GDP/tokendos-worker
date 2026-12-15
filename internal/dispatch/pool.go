@@ -114,16 +114,26 @@ type WorkerStatusSnapshot struct {
 
 // ConfigView 本地管理面展示的基础节点配置视图
 type ConfigView struct {
-	WorkerID    string             `json:"worker_id"`
-	AdminListen string             `json:"admin_listen"`
-	ConfigPath  string             `json:"config_path"`
-	Usage       config.UsageConfig `json:"usage"`
-	UsageDBPath string             `json:"usage_db_path,omitempty"`
+	WorkerID     string                    `json:"worker_id"`
+	AdminListen  string                    `json:"admin_listen"`
+	ConfigPath   string                    `json:"config_path"`
+	Usage        config.UsageConfig        `json:"usage"`
+	UsageDBPath  string                    `json:"usage_db_path,omitempty"`
+	RuntimeCheck config.RuntimeCheckConfig `json:"runtime_check"`
+}
+
+// RuntimeCheckPatch 更新 CLI 运行时新版本定时检查配置补丁
+type RuntimeCheckPatch struct {
+	Enabled          *bool   `json:"enabled,omitempty"`
+	CheckIntervalSec *int    `json:"check_interval_sec,omitempty"`
+	Mirror           *string `json:"mirror,omitempty"`
+	ProxyURL         *string `json:"proxy_url,omitempty"`
 }
 
 // ConfigPatch 更新节点基础配置
 type ConfigPatch struct {
-	WorkerID string `json:"worker_id"`
+	WorkerID     string             `json:"worker_id"`
+	RuntimeCheck *RuntimeCheckPatch `json:"runtime_check,omitempty"`
 }
 
 // InferenceConfigPatch 更新推理端点配置的补丁
@@ -1242,6 +1252,7 @@ func (p *Pool) GetSlotConfig(slotID string) (config.SlotConfig, bool) {
 func (p *Pool) GetConfigView() ConfigView {
 	p.mu.RLock()
 	usageCfg := p.cfg.Usage
+	runtimeCheckCfg := p.cfg.RuntimeCheck
 	workerID := p.cfg.WorkerID
 	adminListen := p.cfg.AdminListen
 	cfgPath := p.cfgPath
@@ -1252,23 +1263,46 @@ func (p *Pool) GetConfigView() ConfigView {
 		resolved = st.DBPath()
 	}
 	return ConfigView{
-		WorkerID:    workerID,
-		AdminListen: adminListen,
-		ConfigPath:  cfgPath,
-		Usage:       usageCfg,
-		UsageDBPath: resolved,
+		WorkerID:     workerID,
+		AdminListen:  adminListen,
+		ConfigPath:   cfgPath,
+		Usage:        usageCfg,
+		UsageDBPath:  resolved,
+		RuntimeCheck: runtimeCheckCfg,
 	}
 }
 
-// UpdateConfig 更新节点基础配置（如 worker_id）并持久化
+// UpdateConfig 更新节点基础配置（如 worker_id、runtime_check）并持久化
 func (p *Pool) UpdateConfig(patch ConfigPatch) (ConfigView, error) {
 	p.mu.Lock()
+	prev := *p.cfg
 	if v := strings.TrimSpace(patch.WorkerID); v != "" {
 		p.cfg.WorkerID = v
 	}
+	if patch.RuntimeCheck != nil {
+		if patch.RuntimeCheck.Enabled != nil {
+			v := *patch.RuntimeCheck.Enabled
+			p.cfg.RuntimeCheck.Enabled = &v
+		}
+		if patch.RuntimeCheck.CheckIntervalSec != nil && *patch.RuntimeCheck.CheckIntervalSec > 0 {
+			p.cfg.RuntimeCheck.CheckIntervalSec = *patch.RuntimeCheck.CheckIntervalSec
+		}
+		if patch.RuntimeCheck.Mirror != nil {
+			p.cfg.RuntimeCheck.Mirror = strings.TrimSpace(*patch.RuntimeCheck.Mirror)
+		}
+		if patch.RuntimeCheck.ProxyURL != nil {
+			p.cfg.RuntimeCheck.ProxyURL = strings.TrimSpace(*patch.RuntimeCheck.ProxyURL)
+		}
+	}
 	p.cfg.ApplyDefaults()
+	if err := p.cfg.Validate(); err != nil {
+		*p.cfg = prev
+		p.mu.Unlock()
+		return ConfigView{}, err
+	}
 	if p.cfgPath != "" {
 		if err := config.Save(p.cfgPath, p.cfg); err != nil {
+			*p.cfg = prev
 			p.mu.Unlock()
 			return ConfigView{}, err
 		}
@@ -2015,6 +2049,7 @@ func (p *Pool) ReloadConfig(ctx context.Context, nextCfg *config.WorkerConfig) (
 	}
 	p.cfg.Inference = nextCfg.Inference
 	p.cfg.Usage = nextCfg.Usage
+	p.cfg.RuntimeCheck = nextCfg.RuntimeCheck
 	infSnap := p.cfg.Inference
 	infSnap.APIKeys = append([]config.APIKeyConfig(nil), p.cfg.Inference.APIKeys...)
 	p.mu.Unlock()

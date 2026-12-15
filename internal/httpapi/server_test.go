@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -260,6 +261,34 @@ func TestHTTPAPIEndpointsAuthRateLimitBusyAndToolFlow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(noV1Body), "Hello world") {
 		t.Fatalf("expected 200 from /responses alias, got status=%d body=%s", resp.StatusCode, string(noV1Body))
+	}
+	for _, tc := range []struct {
+		data   string
+		status int
+	}{
+		{`{"model":"claude-sonnet-4-5","input":"` + strings.Repeat("hello ", 5000) + `"}`, 200},
+		{`{"input":"missing model"}`, 400},
+	} {
+		var wire bytes.Buffer
+		gz := gzip.NewWriter(&wire)
+		io.WriteString(gz, tc.data)
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/responses", &wire)
+		req.Header.Set("Authorization", "Bearer "+keyRes.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != tc.status || res.Header.Get("X-TokenDos-Request-Decoded") != "gzip" ||
+			(tc.status == 200 && !bytes.Contains(data, []byte("Hello world"))) {
+			t.Fatalf("unexpected compressed inference response: %d %s", res.StatusCode, data)
+		}
 	}
 
 	// 10b. /responses 携带 web_search 等内置工具时，非严格模式应降级忽略而不是 400 unsupported_by_cli_engine

@@ -205,13 +205,27 @@ type agyRound struct {
 	fastResumeWindow  time.Duration
 	emittedError      bool
 	lastErrMsg        string
-	acpMode           bool
-	acpErrDetector    *acpExecutorErrorDetector
-	acpLastUsedTokens int32
-	capturedTools     []*pendingMCPTool
-	debounceTimer     *time.Timer
-	settled           bool
-	doneCh            chan error
+	acpMode             bool
+	acpFirstFrameSeen   bool
+	acpFirstFrameCh     chan struct{}
+	acpFirstFrameClosed bool
+	acpErrDetector      *acpExecutorErrorDetector
+	acpLastUsedTokens   int32
+	capturedTools       []*pendingMCPTool
+	debounceTimer       *time.Timer
+	settled             bool
+	doneCh              chan error
+}
+
+func (r *agyRound) markACPFirstFrameSeenLocked() {
+	if r == nil {
+		return
+	}
+	r.acpFirstFrameSeen = true
+	if r.acpFirstFrameCh != nil && !r.acpFirstFrameClosed {
+		r.acpFirstFrameClosed = true
+		close(r.acpFirstFrameCh)
+	}
 }
 
 func (r *agyRound) signalUsageReadyLocked() {
@@ -343,11 +357,13 @@ type Engine struct {
 	maxSessionsCustom bool
 	sessionIdleTTL     time.Duration
 	auxSessionIdleTTL  time.Duration
-	warmACPIdleTTL     time.Duration
-	warmACPMaxAge      time.Duration
-	warmACPMaxSessions int32
-	maxWarmACPProcs    int
-	maxPromptBytes     int
+	warmACPIdleTTL       time.Duration
+	warmACPMaxAge        time.Duration
+	warmACPMaxSessions   int32
+	maxWarmACPProcs      int
+	maxPromptBytes       int
+	acpFirstFrameTimeout time.Duration // <=0 表示走环境变量 TOKENDOS_AGY_ACP_FIRST_FRAME_TIMEOUT_SEC 或默认值 (60s)
+	acpLogPollInterval   time.Duration // <=0 表示走环境变量 TOKENDOS_AGY_ACP_LOG_POLL_MS 或默认值 (200ms)
 
 	mu                     sync.Mutex
 	httpLn                 net.Listener
@@ -440,6 +456,18 @@ func (e *Engine) SetWarmACPLimits(maxWarm int, idleTTL, maxAge time.Duration, ma
 func (e *Engine) SetForceStreamJSONForText(force bool) {
 	e.mu.Lock()
 	e.forceStreamJSONForText = force
+	e.mu.Unlock()
+}
+
+// SetACPPreFirstFrameLimits 覆盖 ACP 首帧前总超时与日志轮询间隔（供单元测试与调优使用；<=0 保持走 env/默认）
+func (e *Engine) SetACPPreFirstFrameLimits(firstFrameTimeout, logPollInterval time.Duration) {
+	e.mu.Lock()
+	if firstFrameTimeout >= 0 {
+		e.acpFirstFrameTimeout = firstFrameTimeout
+	}
+	if logPollInterval >= 0 {
+		e.acpLogPollInterval = logPollInterval
+	}
 	e.mu.Unlock()
 }
 
@@ -1129,6 +1157,7 @@ func (s *agySession) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, 
 			if round.firstToolAt.IsZero() {
 				round.firstToolAt = time.Now()
 			}
+			round.markACPFirstFrameSeenLocked()
 			round.capturedTools = append(round.capturedTools, pt)
 			round.scheduleFlushLocked(batchDebounce)
 			dispatchedToRound = true
@@ -2589,9 +2618,10 @@ func (e *Engine) Infer(ctx context.Context, req *edgepb.CanonicalRequest, emit e
 		requestID:      req.RequestID,
 		model:          req.Model,
 		emit:           emit,
-		stopFilter:     engine.NewStopSequenceFilter(stopSeqs),
-		acpErrDetector: &acpExecutorErrorDetector{},
-		usageWait:      e.toolUsageWaitSnapshot(),
+		stopFilter:      engine.NewStopSequenceFilter(stopSeqs),
+		acpFirstFrameCh: make(chan struct{}),
+		acpErrDetector:  &acpExecutorErrorDetector{},
+		usageWait:       e.toolUsageWaitSnapshot(),
 		usageReadyCh:   make(chan struct{}),
 		abortCh:        make(chan struct{}),
 		doneCh:         make(chan error, 1),
@@ -2636,6 +2666,7 @@ func (e *Engine) Infer(ctx context.Context, req *edgepb.CanonicalRequest, emit e
 				round.firstToolAt = round.resumedAt
 			}
 			if !round.settled {
+				round.markACPFirstFrameSeenLocked()
 				round.capturedTools = append(round.capturedTools, queued...)
 				round.scheduleFlushLocked(batchDebounce)
 			}
@@ -2650,6 +2681,15 @@ func (e *Engine) Infer(ctx context.Context, req *edgepb.CanonicalRequest, emit e
 		log.Printf("[agy:%s] req=%s conv=%.12s sess=%s mode=%s acp=%v resume=%d queued=%d tools_changed=%v",
 			slotSnap.SlotID, req.RequestID, convKey, sess.id, match.Mode, round.acpMode, len(match.MatchedToolResults), len(queued), toolsChanged)
 
+		var resumeProc *acpProcHandle
+		var resumeLogCursor acpLogCursor
+		if round.acpMode {
+			sess.mu.Lock()
+			resumeProc = sess.acpProc
+			sess.mu.Unlock()
+			resumeLogCursor = captureACPLogCursor(resumeProc)
+		}
+
 		for idx, tr := range match.MatchedToolResults {
 			outText := tr.Output
 			if idx == len(match.MatchedToolResults)-1 && strings.TrimSpace(match.IncrementalUserText) != "" {
@@ -2660,7 +2700,18 @@ func (e *Engine) Infer(ctx context.Context, req *edgepb.CanonicalRequest, emit e
 				IsError: tr.IsError,
 			})
 		}
+		var stopWatchdog func()
+		if round.acpMode && resumeProc != nil {
+			stopWatchdog = e.startACPPreFirstFrameWatchdog(ctx, sess, round, resumeProc, resumeLogCursor)
+		}
 		err := sess.waitRound(ctx, round)
+		if stopWatchdog != nil {
+			stopWatchdog()
+		}
+		if resumeProc != nil && resumeProc.fastFailed.Load() {
+			sess.detachACPProcIfMatches(resumeProc)
+			go resumeProc.forceClose()
+		}
 		if err != nil && round.acpMode && errors.Is(err, context.Canceled) {
 			sess.sendACPCancel()
 		}

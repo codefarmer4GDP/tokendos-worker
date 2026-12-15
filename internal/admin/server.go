@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -31,9 +33,10 @@ type Server struct {
 	adminToken    string
 	pool          *dispatch.Pool
 	infSrv        *httpapi.Server
-	loginMgr      *LoginSessionManager
-	installMgr    *tdruntime.InstallManager
-	authMgr       *auth.Manager
+	loginMgr       *LoginSessionManager
+	installMgr     *tdruntime.InstallManager
+	runtimeUpdater *tdruntime.UpdateChecker
+	authMgr        *auth.Manager
 	discoverer    *discovery.Service
 	quotaSvc      *discovery.QuotaService
 	ipDiscoverer  *discovery.PublicIPService
@@ -48,15 +51,27 @@ func NewServer(listenAddr string, pool *dispatch.Pool, infSrv *httpapi.Server) *
 		listenAddr = config.DefaultAdminListen
 	}
 	s := &Server{
-		listenAddr:   listenAddr,
-		pool:         pool,
-		infSrv:       infSrv,
-		loginMgr:     NewLoginSessionManager(),
-		installMgr:   tdruntime.NewInstallManager(),
-		authMgr:      auth.NewManager(),
-		discoverer:   discovery.NewService(),
-		quotaSvc:     discovery.NewQuotaService(),
-		ipDiscoverer: discovery.NewPublicIPService(),
+		listenAddr:     listenAddr,
+		pool:           pool,
+		infSrv:         infSrv,
+		loginMgr:       NewLoginSessionManager(),
+		installMgr:     tdruntime.NewInstallManager(),
+		runtimeUpdater: tdruntime.NewUpdateChecker(),
+		authMgr:        auth.NewManager(),
+		discoverer:     discovery.NewService(),
+		quotaSvc:       discovery.NewQuotaService(),
+		ipDiscoverer:   discovery.NewPublicIPService(),
+	}
+	s.syncRuntimeCheckDefaults()
+	if s.installMgr != nil && s.runtimeUpdater != nil {
+		s.installMgr.SetOnCompleted(func(snap tdruntime.InstallTaskSnapshot) {
+			if strings.ToLower(strings.TrimSpace(snap.Status)) != "succeeded" {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s.runtimeUpdater.RefreshLocal(ctx, s.discoverHome)
+		})
 	}
 	if pool != nil {
 		codexResolver := func(slot config.SlotConfig) (discovery.CodexRPCSession, bool) {
@@ -149,6 +164,19 @@ func (s *Server) InstallManager() *tdruntime.InstallManager {
 	return s.installMgr
 }
 
+// RuntimeUpdateChecker 返回终端运行时新版本定时检查器（可供测试注入 mock 端点）
+func (s *Server) RuntimeUpdateChecker() *tdruntime.UpdateChecker {
+	return s.runtimeUpdater
+}
+
+func (s *Server) syncRuntimeCheckDefaults() {
+	if s.runtimeUpdater == nil || s.pool == nil {
+		return
+	}
+	cfg := s.pool.ConfigSnapshot().RuntimeCheck
+	s.runtimeUpdater.SetDefaults(cfg.EffectiveMirror(), cfg.ProxyURL, cfg.EffectiveIntervalSec())
+}
+
 // AuthManager 返回本地多方式 OAuth 与凭据物化管理器（可供测试覆盖 Endpoints）
 func (s *Server) AuthManager() *auth.Manager {
 	return s.authMgr
@@ -209,6 +237,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/models/discover", s.handleDiscoverModels)
 	mux.HandleFunc("/api/system/public-ip", s.handlePublicIP)
 	mux.HandleFunc("/api/runtimes", s.handleRuntimes)
+	mux.HandleFunc("/api/runtimes/check-updates", s.handleRuntimeCheckUpdates)
 	mux.HandleFunc("/api/runtimes/install", s.handleRuntimeInstall)
 	mux.HandleFunc("/api/runtimes/install/", s.handleRuntimeInstallStatus)
 	mux.HandleFunc("/api/runtimes/uninstall", s.handleRuntimeUninstall)
@@ -316,7 +345,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.pool.StatusSnapshot(s.infSrv))
+	var infProvider dispatch.InferenceStatusProvider
+	if s.infSrv != nil {
+		infProvider = s.infSrv
+	}
+	var summary tdruntime.RuntimeUpdateSummary
+	if s.runtimeUpdater != nil {
+		summary = s.runtimeUpdater.CachedSummary()
+	}
+	writeJSON(w, http.StatusOK, struct {
+		dispatch.WorkerStatusSnapshot
+		RuntimeUpdates tdruntime.RuntimeUpdateSummary `json:"runtime_updates"`
+	}{
+		WorkerStatusSnapshot: s.pool.StatusSnapshot(infProvider),
+		RuntimeUpdates:       summary,
+	})
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -334,6 +377,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		s.syncRuntimeCheckDefaults()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
 			"config": cfgView,
@@ -904,6 +948,70 @@ func (s *Server) startBackgroundQuotaSyncWithDelays(ctx context.Context, initial
 	}()
 }
 
+// StartBackgroundRuntimeUpdateCheck 启动后台周期性 CLI 运行时新版本检查协程（仅更新管理台状态，不主动打印终端日志）
+func (s *Server) StartBackgroundRuntimeUpdateCheck(ctx context.Context) {
+	s.startBackgroundRuntimeUpdateCheckWithDelays(ctx, 3*time.Second, func() (bool, time.Duration, tdruntime.CheckUpdatesRequest) {
+		if s.pool == nil {
+			return true, time.Duration(tdruntime.DefaultUpdateCheckIntervalSec) * time.Second, tdruntime.CheckUpdatesRequest{
+				Mirror: tdruntime.MirrorNpmmirror,
+			}
+		}
+		rc := s.pool.ConfigSnapshot().RuntimeCheck
+		return rc.EffectiveEnabled(),
+			time.Duration(rc.EffectiveIntervalSec()) * time.Second,
+			tdruntime.CheckUpdatesRequest{
+				Mirror:   rc.EffectiveMirror(),
+				ProxyURL: rc.ProxyURL,
+			}
+	})
+}
+
+func (s *Server) startBackgroundRuntimeUpdateCheckWithDelays(
+	ctx context.Context,
+	initialDelay time.Duration,
+	nextConfig func() (enabled bool, interval time.Duration, req tdruntime.CheckUpdatesRequest),
+) {
+	if s.runtimeUpdater == nil {
+		return
+	}
+	checkOnce := func() {
+		enabled, interval, req := nextConfig()
+		s.runtimeUpdater.SetDefaults(req.Mirror, req.ProxyURL, int(interval.Seconds()))
+		if !enabled {
+			return
+		}
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		s.runtimeUpdater.CheckAll(cctx, s.discoverHome, req)
+	}
+
+	go func() {
+		initTimer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			initTimer.Stop()
+			return
+		case <-initTimer.C:
+			checkOnce()
+		}
+
+		for {
+			_, waitDur, _ := nextConfig()
+			if waitDur <= 0 {
+				waitDur = time.Duration(tdruntime.DefaultUpdateCheckIntervalSec) * time.Second
+			}
+			t := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+				checkOnce()
+			}
+		}
+	}()
+}
+
 func (s *Server) handleSlotsQuotas(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1262,10 +1370,76 @@ func (s *Server) handleRuntimes(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	q := r.URL.Query()
+	forceCheck := q.Get("check") == "1" ||
+		strings.EqualFold(q.Get("check"), "true") ||
+		q.Get("check_updates") == "1" ||
+		strings.EqualFold(q.Get("check_updates"), "true")
+
+	if forceCheck && s.runtimeUpdater != nil {
+		req := s.defaultRuntimeCheckRequest()
+		if m := strings.TrimSpace(q.Get("mirror")); m != "" {
+			req.Mirror = m
+		}
+		if p := strings.TrimSpace(q.Get("proxy_url")); p != "" {
+			req.ProxyURL = p
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		report := s.runtimeUpdater.CheckAll(ctx, s.discoverHome, req)
+		writeJSON(w, http.StatusOK, report)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	if s.runtimeUpdater != nil {
+		report := s.runtimeUpdater.RefreshLocal(ctx, s.discoverHome)
+		writeJSON(w, http.StatusOK, report)
+		return
+	}
 	report := tdruntime.DetectAll(ctx, s.discoverHome)
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleRuntimeCheckUpdates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req tdruntime.CheckUpdatesRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "解析 JSON 失败: " + err.Error()})
+			return
+		}
+	}
+	defReq := s.defaultRuntimeCheckRequest()
+	if strings.TrimSpace(req.Mirror) == "" {
+		req.Mirror = defReq.Mirror
+	}
+	if strings.TrimSpace(req.ProxyURL) == "" {
+		req.ProxyURL = defReq.ProxyURL
+	}
+	if m := strings.ToLower(strings.TrimSpace(req.Mirror)); m != tdruntime.MirrorNpmmirror && m != tdruntime.MirrorOfficial {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("不支持的 mirror %q（仅支持 npmmirror 或 official）", req.Mirror)})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	report := s.runtimeUpdater.CheckAll(ctx, s.discoverHome, req)
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) defaultRuntimeCheckRequest() tdruntime.CheckUpdatesRequest {
+	if s.pool == nil {
+		return tdruntime.CheckUpdatesRequest{Mirror: tdruntime.MirrorNpmmirror}
+	}
+	rc := s.pool.ConfigSnapshot().RuntimeCheck
+	return tdruntime.CheckUpdatesRequest{
+		Mirror:   rc.EffectiveMirror(),
+		ProxyURL: rc.ProxyURL,
+	}
 }
 
 func (s *Server) handleRuntimeInstall(w http.ResponseWriter, r *http.Request) {
@@ -1592,6 +1766,7 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.syncRuntimeCheckDefaults()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"diff": diff,
