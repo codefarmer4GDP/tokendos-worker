@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -160,6 +161,10 @@ func TestHTTPAPIEndpointsAuthRateLimitBusyAndToolFlow(t *testing.T) {
 	if resp.StatusCode != 200 || resp.Header.Get(classify.HeaderIgnoredParams) != "temperature" {
 		t.Fatalf("unexpected stream response status=%d ignored=%s", resp.StatusCode, resp.Header.Get(classify.HeaderIgnoredParams))
 	}
+	if len(resp.Header.Get("X-TokenDos-Worker-Node")) != 16 || resp.Header.Get("X-TokenDos-Worker-First-Event-Ms") == "" ||
+		resp.Header.Get("X-TokenDos-Worker-Before-Headers-Ms") == "" {
+		t.Fatal("missing worker timing at SSE header commit")
+	}
 	if !strings.Contains(string(sBody), "event: message_start") || !strings.Contains(string(sBody), "Hello ") || !strings.Contains(string(sBody), "event: message_stop") {
 		t.Fatalf("unexpected Anthropic SSE body: %s", string(sBody))
 	}
@@ -285,6 +290,11 @@ func TestHTTPAPIEndpointsAuthRateLimitBusyAndToolFlow(t *testing.T) {
 		}
 		data, _ := io.ReadAll(res.Body)
 		res.Body.Close()
+		if len(res.Header.Get("X-TokenDos-Worker-Node")) != 16 || res.Header.Get("X-TokenDos-Worker-Read-Ms") == "" ||
+			res.Header.Get("X-TokenDos-Worker-Body-Bytes") != fmt.Sprint(len(tc.data)) ||
+			(tc.status == 200 && (res.Header.Get("X-TokenDos-Worker-Before-Headers-Ms") == "" || res.Header.Get("X-TokenDos-Worker-First-Event-Ms") == "")) {
+			t.Fatalf("missing worker timing for compressed request, status=%d", res.StatusCode)
+		}
 		if res.StatusCode != tc.status || res.Header.Get("X-TokenDos-Request-Decoded") != "gzip" ||
 			(tc.status == 200 && !bytes.Contains(data, []byte("Hello world"))) {
 			t.Fatalf("unexpected compressed inference response: %d %s", res.StatusCode, data)
@@ -552,7 +562,7 @@ func TestHTTPAPIShortCircuitSetsHeaderAndZeroUsage(t *testing.T) {
 	}
 }
 
-func boolPtr(v bool) *bool { return &v }
+func boolPtr(v bool) *bool    { return &v }
 func strPtr(s string) *string { return &s }
 
 func TestHTTPAPIStreamZeroUsageContinuationSignaling(t *testing.T) {

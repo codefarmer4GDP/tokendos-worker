@@ -665,6 +665,7 @@ func (s *Server) applyQuotaSnapshotToPoolOnly(snap discovery.AccountQuotaSnapsho
 			RemainingPercent: w.RemainingPercent,
 			UsedPercent:      w.UsedPercent,
 			ResetAt:          w.ResetAt,
+			Status:           w.Status,
 		})
 	}
 	s.pool.ApplyQuotaSnapshot(snap.SlotID, dispatch.SlotQuotaSnapshot{

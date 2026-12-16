@@ -268,6 +268,26 @@ func runMockAgyACP() {
 				continue
 			}
 
+			if scenario == "exec_err_individual_quota" {
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 17h12m20s."},
+						},
+					},
+				})
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+				continue
+			}
+
 			if strings.Contains(promptStr, "MOCK_LOG_429_HANG") {
 				if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
 					logDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
@@ -1855,6 +1875,24 @@ func TestACPExecutorErrorDetectorBannerAndShortText(t *testing.T) {
 	if isErr || errMsg != "" || pending != "⚠" {
 		t.Fatalf("expected pending short text flushed on Finish(), got pending=%q errMsg=%q isErr=%v", pending, errMsg, isErr)
 	}
+
+	// 3. 截获周额度 / 个人配额到达横幅，确保首块不放行且 Finish() 转为错误消息
+	for _, chunks := range [][]string{
+		{"⚠ ", "Individual quota reached.", " Please upgrade your subscription to increase your limits. Resets in 17h12m20s."},
+		{"\n⚠ ", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 17h12m20s."},
+	} {
+		var quotaDet acpExecutorErrorDetector
+		for _, chunk := range chunks {
+			safe, isErr := quotaDet.Feed(chunk)
+			if safe != "" {
+				t.Fatalf("expected no leaked quota banner text for %q, got %q (isErr=%v)", chunk, safe, isErr)
+			}
+		}
+		pText, qErrMsg, qIsErr := quotaDet.Finish()
+		if !qIsErr || pText != "" || !strings.Contains(qErrMsg, "Individual quota reached") || !strings.Contains(qErrMsg, "17h12m20s") {
+			t.Fatalf("expected captured quota banner error on Finish(), got pending=%q errMsg=%q isErr=%v", pText, qErrMsg, qIsErr)
+		}
+	}
 }
 
 func TestACPInspectLogLineAndCursor(t *testing.T) {
@@ -2150,5 +2188,61 @@ func TestACPPreFirstFrameCursorIgnoresHistoricalLog(t *testing.T) {
 	}
 	if errEv != nil || !strings.Contains(textOut, "ACP_OK") {
 		t.Fatalf("expected historical 429 log before prompt not to trigger fast-fail, text=%q err=%+v", textOut, errEv)
+	}
+}
+
+func TestAntigravityACPIndividualQuotaBannerTriggersRateLimitError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotHome := filepath.Join(t.TempDir(), "slot-home")
+	agyCfgDir := filepath.Join(slotHome, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(agyCfgDir, 0o700)
+	_ = os.WriteFile(filepath.Join(agyCfgDir, "oauth_credentials.json"), []byte(`{"gemini_api_key":"AIzaMockKey"}`), 0o600)
+
+	t.Setenv("GO_WANT_MOCK_AGY", "1")
+	t.Setenv("MOCK_AGY_SCENARIO", "exec_err_individual_quota")
+
+	eng := New(config.SlotConfig{
+		SlotID:     "agy-acp-quota",
+		EngineType: config.EngineAntigravityCLI,
+		HomeDir:    slotHome,
+		CLIBinary:  exe,
+		Models:     []string{"gemini-4-argon-high"},
+		Enabled:    true,
+	})
+	defer eng.Close()
+
+	var textOut string
+	var gotErr *edgepb.ErrorDetail
+	if err := eng.Infer(context.Background(), &edgepb.CanonicalRequest{
+		RequestID:       "r-quota",
+		ConversationKey: "conv-quota",
+		Model:           "gemini-4-argon-high",
+		Messages: []*edgepb.CanonicalMessage{
+			{
+				Role:   "user",
+				Blocks: []*edgepb.ContentBlock{{Type: "text", Text: "hello"}},
+			},
+		},
+	}, func(ev *edgepb.CanonicalEvent) error {
+		if ev.EventType == edgepb.EventTextDelta {
+			textOut += ev.Text
+		}
+		if ev.EventType == edgepb.EventError {
+			gotErr = ev.Error
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("unexpected Infer return error: %v", err)
+	}
+
+	if textOut != "" {
+		t.Fatalf("expected quota banner NOT emitted as TextDelta, got %q", textOut)
+	}
+	wantRetry := int32(17*3600 + 12*60 + 20)
+	if gotErr == nil || gotErr.HTTPStatus != 429 || !gotErr.RateLimited || gotErr.RetryAfterSeconds != wantRetry {
+		t.Fatalf("expected 429 rate_limit EventError with retry=%d, got %+v", wantRetry, gotErr)
 	}
 }

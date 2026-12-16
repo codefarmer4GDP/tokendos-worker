@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -359,7 +360,9 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 			maxBytes = config.DefaultMaxBodyBytes
 		}
 
+		readStart := time.Now()
 		rawBody, err := readInferenceBody(w, r, maxBytes)
+		readEnd := time.Now()
 		if err != nil {
 			if errors.Is(err, errUnsupportedEncoding) {
 				w.Header().Set("Accept-Encoding", "gzip, identity")
@@ -375,6 +378,11 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 			return
 		}
 
+		// 仅返回有界诊断数据，不透出配置中的主机名。Worker 读包含解压，不含前置代理缓冲。
+		node := sha256.Sum256([]byte(s.pool.WorkerID()))
+		w.Header().Set("X-TokenDos-Worker-Node", hex.EncodeToString(node[:8]))
+		w.Header().Set("X-TokenDos-Worker-Read-Ms", fmt.Sprint(readEnd.Sub(readStart).Milliseconds()))
+		w.Header().Set("X-TokenDos-Worker-Body-Bytes", fmt.Sprint(len(rawBody)))
 		cls := classify.Classify(rawBody, r.Header, false)
 		reqID := s.nextRequestID(r.Header)
 		req, err := ingress.ToCanonicalRequest(rawBody, ingressProto, reqID, "key:"+keyCfg.ID, r.Header, &cls)
@@ -396,6 +404,14 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 		var zeroUsageContinuation bool
 		var continuationSignaled bool
 		var shortCircuit bool
+		// 只记录引擎回调。短路响应没有引擎事件，不能把发出响应头的时间当成推理首包。
+		var firstEvent atomic.Int64
+		setTiming := func() {
+			w.Header().Set("X-TokenDos-Worker-Before-Headers-Ms", fmt.Sprint(time.Since(readEnd).Milliseconds()))
+			if elapsed := firstEvent.Load(); elapsed > 0 {
+				w.Header().Set("X-TokenDos-Worker-First-Event-Ms", fmt.Sprint(elapsed/int64(time.Millisecond)))
+			}
+		}
 		emitter := render.NewEmitter(
 			ingressProto,
 			req.Model,
@@ -407,6 +423,7 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 			req.Tools,
 			cancelInfer,
 			func() {
+				setTiming()
 				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-cache")
 				w.Header().Set("Connection", "keep-alive")
@@ -546,6 +563,7 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 				w.Header().Set(classify.HeaderIgnoredParams, ignoredHeader)
 			}
 			w.Header().Set("X-TokenDos-Short-Circuit", "1")
+			setTiming()
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(respBytes)
@@ -590,6 +608,9 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 
 		traceCtx := dispatch.WithInferTrace(inferCtx, &trace)
 		inferErr := s.pool.Infer(traceCtx, req, filter, func(ev *edgepb.CanonicalEvent) error {
+			if ev != nil && firstEvent.Load() == 0 {
+				firstEvent.CompareAndSwap(0, time.Since(startedAt).Nanoseconds())
+			}
 			if ev != nil && (ev.ZeroUsageContinuation || (ev.Usage != nil && ev.Usage.ZeroUsageContinuation)) {
 				zeroUsageContinuation = true
 				if req.Stream && !continuationSignaled {
@@ -633,6 +654,7 @@ func (s *Server) handleInfer(ingressProto string) http.HandlerFunc {
 
 		// 若尚未向 SSE 写出任何帧，则统一映射 HTTP 错误状态码
 		if !emitter.HasWrittenSSE() {
+			setTiming()
 			if errDetail := emitter.ErrorDetail(); errDetail != nil {
 				status := int(errDetail.HTTPStatus)
 				if status <= 0 {

@@ -1358,3 +1358,137 @@ func TestPoolApplyQuotaSnapshotAutoDrainOnAuthFailureAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolRuntimeWeeklyQuotaDrainNotClearedByHealthy5hSnapshot(t *testing.T) {
+	cfg := &config.WorkerConfig{
+		WorkerID: "w-weekly-drain",
+		Inference: config.InferenceConfig{
+			Enabled:     true,
+			QueueWaitMs: 60,
+			Routing: config.RoutingConfig{
+				Strategy:                  config.RoutingStrategySequential,
+				AutoDrainOnQuotaExhausted: boolPtr(true),
+				QuotaDrainThresholdPct:    98,
+				MaxFailoverAttempts:       2,
+			},
+		},
+		Slots: []config.SlotConfig{
+			{SlotID: "agy-weekly-hit", EngineType: config.EngineAntigravityCLI, Models: []string{"claude-sonnet-4-5", "gemini-4-neon"}, Priority: 1, Enabled: true},
+			{SlotID: "agy-healthy", EngineType: config.EngineAntigravityCLI, Models: []string{"claude-sonnet-4-5", "gemini-4-neon"}, Priority: 2, Enabled: true},
+		},
+	}
+
+	var pool *Pool
+	pool = New(cfg, filepath.Join(t.TempDir(), "accounts.yaml"), func(slot config.SlotConfig) engine.Engine {
+		return &mockEngine{
+			slot: slot,
+			inferFn: func(ctx context.Context, req *edgepb.CanonicalRequest, emit engine.EventEmitter) error {
+				if slot.SlotID == "agy-weekly-hit" {
+					return emit(&edgepb.CanonicalEvent{
+						RequestID: req.RequestID,
+						EventType: edgepb.EventError,
+						Error: &edgepb.ErrorDetail{
+							Code:              "rate_limit_error",
+							HTTPStatus:        429,
+							Message:           "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 17h12m20s.",
+							Retryable:         true,
+							RateLimited:       true,
+							RetryAfterSeconds: 17*3600 + 12*60 + 20,
+						},
+					})
+				}
+				_ = emit(&edgepb.CanonicalEvent{EventType: edgepb.EventTextDelta, Text: "ok-" + slot.SlotID})
+				return emit(&edgepb.CanonicalEvent{EventType: edgepb.EventFinish})
+			},
+		}
+	})
+
+	// 模拟触发 429 后立即执行的配额快照刷新：5h 窗口仍有 85% 余量（周额度到了但 5h 没到）
+	snapshotApplied := make(chan struct{}, 1)
+	future5h := time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339)
+	pool.SetOnSlotRateLimited(func(slotID string) {
+		pool.ApplyQuotaSnapshot(slotID, SlotQuotaSnapshot{
+			SlotID: slotID,
+			Source: "live",
+			Windows: []QuotaWindowSnapshot{
+				{Key: "claude-5h", Label: "Claude · 5h", Group: "Claude", Window: "5h", RemainingPercent: 85, UsedPercent: 15, ResetAt: future5h},
+				{Key: "gemini-5h", Label: "Gemini · 5h", Group: "Gemini", Window: "5h", RemainingPercent: 90, UsedPercent: 10, ResetAt: future5h},
+			},
+		})
+		select {
+		case snapshotApplied <- struct{}{}:
+		default:
+		}
+	})
+
+	req := &edgepb.CanonicalRequest{RequestID: "req-weekly-1", Model: "claude-sonnet-4-5"}
+	if err := pool.Infer(context.Background(), req, SelectionFilter{}, nil); err != nil {
+		t.Fatalf("expected seamless failover to agy-healthy, got %v", err)
+	}
+	if req.SlotID != "agy-healthy" {
+		t.Fatalf("expected failover to agy-healthy, got %s", req.SlotID)
+	}
+
+	select {
+	case <-snapshotApplied:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetOnSlotRateLimited callback")
+	}
+
+	// 验证 agy-weekly-hit 的 claude 运行时摘流未被健康 5h 快照误删，且冷却时长保留约 17h12m20s
+	views := pool.ListSlotViews()
+	var weeklyRt *engine.SlotRuntimeState
+	for _, v := range views {
+		if v.Config.SlotID == "agy-weekly-hit" {
+			cp := v.Runtime
+			weeklyRt = &cp
+		}
+	}
+	if weeklyRt == nil || !weeklyRt.PartialDrained || len(weeklyRt.AutoDrains) != 1 {
+		t.Fatalf("expected agy-weekly-hit claude scope to remain auto-drained after healthy 5h snapshot, got %+v", weeklyRt)
+	}
+	if weeklyRt.AutoDrains[0].Scope != "claude" || weeklyRt.AutoDrains[0].Reason != "quota_exhausted" {
+		t.Fatalf("unexpected auto_drain entry: %+v", weeklyRt.AutoDrains[0])
+	}
+	until, err := time.Parse(time.RFC3339, weeklyRt.AutoDrains[0].Until)
+	if err != nil || time.Until(until) < 17*time.Hour {
+		t.Fatalf("expected weekly drain until ~17h12m20s in future, got %q (err=%v)", weeklyRt.AutoDrains[0].Until, err)
+	}
+
+	// 如果后续 5h 快照显示 5h 也耗尽（4h 重置），不得缩短原有更长的 17h 周额度摘流时长
+	pool.ApplyQuotaSnapshot("agy-weekly-hit", SlotQuotaSnapshot{
+		SlotID: "agy-weekly-hit",
+		Source: "live",
+		Windows: []QuotaWindowSnapshot{
+			{Key: "claude-5h", Label: "Claude · 5h", Group: "Claude", Window: "5h", RemainingPercent: 0, UsedPercent: 100, ResetAt: future5h},
+		},
+	})
+	for _, v := range pool.ListSlotViews() {
+		if v.Config.SlotID == "agy-weekly-hit" {
+			u2, _ := time.Parse(time.RFC3339, v.Runtime.AutoDrains[0].Until)
+			if time.Until(u2) < 17*time.Hour {
+				t.Fatalf("expected longer runtime weekly reset preserved over 4h 5h-snapshot, got %q", v.Runtime.AutoDrains[0].Until)
+			}
+		}
+	}
+
+	// 同账号未受影响的 Gemini 仍可正常调度
+	gReq := &edgepb.CanonicalRequest{RequestID: "req-weekly-g", Model: "gemini-4-neon"}
+	if err := pool.Infer(context.Background(), gReq, SelectionFilter{AllowedSlots: []string{"agy-weekly-hit"}}, nil); err != nil {
+		t.Fatalf("expected unaffected gemini scope to remain routable, got %v", err)
+	}
+
+	// 若单窗口返回 Status="disabled" 且无剩余百分比，也应触发摘流
+	pool.ApplyQuotaSnapshot("agy-weekly-hit", SlotQuotaSnapshot{
+		SlotID: "agy-weekly-hit",
+		Source: "live",
+		Windows: []QuotaWindowSnapshot{
+			{Key: "gemini-weekly", Label: "Gemini · Weekly", Group: "Gemini", Window: "weekly", RemainingPercent: 0, UsedPercent: 100, Status: "disabled", ResetAt: future5h},
+		},
+	})
+	for _, v := range pool.ListSlotViews() {
+		if v.Config.SlotID == "agy-weekly-hit" && !v.Runtime.AutoDrained {
+			t.Fatalf("expected slot auto_drained when both claude and gemini are drained, got %+v", v.Runtime)
+		}
+	}
+}

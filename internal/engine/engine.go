@@ -70,7 +70,7 @@ var (
 	reRetryAfterSec  = regexp.MustCompile(`(?i)(?:retry[- ]after|retry in|try again in|wait|resets? (?:in|after))\s*(\d+)\s*(?:s|sec|secs|second|seconds)\b`)
 	reRetryAfterMin  = regexp.MustCompile(`(?i)(?:retry[- ]after|retry in|try again in|wait|resets? (?:in|after))\s*(\d+)\s*(?:m|min|mins|minute|minutes)\b`)
 	reRetryAfterHour = regexp.MustCompile(`(?i)(?:retry[- ]after|retry in|try again in|wait|resets? (?:in|after))\s*(\d+)\s*(?:h|hr|hrs|hour|hours)\b`)
-	reResetHoursMins = regexp.MustCompile(`(?i)resets?\s+(?:in|after)\s*(\d+)\s*h(?:ours?|rs?)?\s*(\d+)\s*m`)
+	reResetCompound  = regexp.MustCompile(`(?i)resets?\s+(?:in|after)\s*(?:(\d+)\s*(?:days?|d))?\s*(?:(\d+)\s*(?:hours?|hrs?|hr|h))?\s*(?:(\d+)\s*(?:minutes?|mins?|min|m))?\s*(?:(\d+)\s*(?:seconds?|secs?|sec|s))?(?:$|[^a-z])`)
 	reHTTP401Status  = regexp.MustCompile(`(?i)(?:^|[\s,:=(/"])401(?:$|[\s,;)/}"])`)
 )
 
@@ -176,10 +176,12 @@ func ClassifyCLIError(errMsg string) (httpStatus int, rateLimited bool, retryAft
 		return 502, false, 0, false, false
 	}
 
-	if m := reResetHoursMins.FindStringSubmatch(lower); len(m) == 3 {
-		h, _ := strconv.Atoi(m[1])
-		mins, _ := strconv.Atoi(m[2])
-		retryAfterSec = h*3600 + mins*60
+	if m := reResetCompound.FindStringSubmatch(lower); len(m) == 5 && (m[1] != "" || m[2] != "" || m[3] != "" || m[4] != "") {
+		d, _ := strconv.Atoi(m[1])
+		h, _ := strconv.Atoi(m[2])
+		mins, _ := strconv.Atoi(m[3])
+		s, _ := strconv.Atoi(m[4])
+		retryAfterSec = d*86400 + h*3600 + mins*60 + s
 	} else if m := reRetryAfterSec.FindStringSubmatch(lower); len(m) == 2 {
 		retryAfterSec, _ = strconv.Atoi(m[1])
 	} else if m := reRetryAfterMin.FindStringSubmatch(lower); len(m) == 2 {

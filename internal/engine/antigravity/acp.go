@@ -52,6 +52,19 @@ const (
 	acpBannerErrPrefix5   = "\n⚠ your antigravity access has been suspended"
 	acpBannerErrPrefix6   = "⚠ your antigravity access has been suspended"
 	acpBannerErrPrefix7   = "\r\n⚠ your antigravity access has been suspended"
+	acpBannerErrPrefix8   = "\n⚠ individual quota reached"
+	acpBannerErrPrefix9   = "⚠ individual quota reached"
+	acpBannerErrPrefix10  = "\r\n⚠ individual quota reached"
+	acpBannerErrPrefix11  = "individual quota reached"
+	acpBannerErrPrefix12  = "\n⚠ weekly quota reached"
+	acpBannerErrPrefix13  = "⚠ weekly quota reached"
+	acpBannerErrPrefix14  = "\r\n⚠ weekly quota reached"
+	acpBannerErrPrefix15  = "\n⚠ quota reached"
+	acpBannerErrPrefix16  = "⚠ quota reached"
+	acpBannerErrPrefix17  = "\r\n⚠ quota reached"
+	acpBannerErrPrefix18  = "\n⚠ you've reached your"
+	acpBannerErrPrefix19  = "⚠ you've reached your"
+	acpBannerErrPrefix20  = "\r\n⚠ you've reached your"
 )
 
 type acpContentBlock struct {
@@ -140,6 +153,19 @@ var acpExecutorErrPrefixes = []string{
 	acpBannerErrPrefix5,
 	acpBannerErrPrefix6,
 	acpBannerErrPrefix7,
+	acpBannerErrPrefix8,
+	acpBannerErrPrefix9,
+	acpBannerErrPrefix10,
+	acpBannerErrPrefix11,
+	acpBannerErrPrefix12,
+	acpBannerErrPrefix13,
+	acpBannerErrPrefix14,
+	acpBannerErrPrefix15,
+	acpBannerErrPrefix16,
+	acpBannerErrPrefix17,
+	acpBannerErrPrefix18,
+	acpBannerErrPrefix19,
+	acpBannerErrPrefix20,
 }
 
 func (d *acpExecutorErrorDetector) Feed(chunk string) (safeText string, capturedErr bool) {

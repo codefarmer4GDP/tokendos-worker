@@ -1248,6 +1248,13 @@ func (p *Pool) GetSlotConfig(slotID string) (config.SlotConfig, bool) {
 	return cp, true
 }
 
+// WorkerID avoids taking a full slot/config snapshot on each HTTP request.
+func (p *Pool) WorkerID() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cfg.WorkerID
+}
+
 // GetConfigView 返回当前基础节点配置视图
 func (p *Pool) GetConfigView() ConfigView {
 	p.mu.RLock()

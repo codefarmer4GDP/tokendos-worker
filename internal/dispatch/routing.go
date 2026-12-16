@@ -22,6 +22,7 @@ type QuotaWindowSnapshot struct {
 	RemainingPercent float64
 	UsedPercent      float64
 	ResetAt          string
+	Status           string
 }
 
 // SlotQuotaSnapshot 表示单账号的上游多窗口配额快照
@@ -37,11 +38,12 @@ type SlotQuotaSnapshot struct {
 }
 
 type autoDrainEntry struct {
-	Scope     string
-	Reason    string
-	Detail    string
-	Until     time.Time
-	UpdatedAt time.Time
+	Scope        string
+	Reason       string
+	Detail       string
+	Until        time.Time
+	UpdatedAt    time.Time
+	FromSnapshot bool
 }
 
 const (
@@ -245,7 +247,7 @@ func (p *Pool) ApplyQuotaSnapshot(slotID string, snap SlotQuotaSnapshot) {
 			if usedPct <= 0 && w.RemainingPercent < 100 {
 				usedPct = 100 - w.RemainingPercent
 			}
-			if usedPct >= threshold || w.RemainingPercent <= 0 {
+			if strings.EqualFold(strings.TrimSpace(w.Status), "disabled") || usedPct >= threshold || w.RemainingPercent <= 0 {
 				st.exhausted = true
 				if st.detail == "" {
 					lbl := strings.TrimSpace(w.Label)
@@ -266,19 +268,23 @@ func (p *Pool) ApplyQuotaSnapshot(slotID string, snap SlotQuotaSnapshot) {
 				if until.IsZero() || !now.Before(until) {
 					until = now.Add(10 * time.Minute)
 				}
-				ms.AutoDrains[sc] = autoDrainEntry{
-					Scope:     sc,
-					Reason:    "quota_exhausted",
-					Detail:    st.detail,
-					Until:     until,
-					UpdatedAt: now,
+				if existing, ok := ms.AutoDrains[sc]; ok && existing.Reason == "quota_exhausted" && !existing.FromSnapshot && now.Before(existing.Until) && existing.Until.After(until) {
+					continue
 				}
-			} else if existing, ok := ms.AutoDrains[sc]; ok && existing.Reason == "quota_exhausted" {
+				ms.AutoDrains[sc] = autoDrainEntry{
+					Scope:        sc,
+					Reason:       "quota_exhausted",
+					Detail:       st.detail,
+					Until:        until,
+					UpdatedAt:    now,
+					FromSnapshot: true,
+				}
+			} else if existing, ok := ms.AutoDrains[sc]; ok && existing.Reason == "quota_exhausted" && existing.FromSnapshot {
 				delete(ms.AutoDrains, sc)
 			}
 		}
 		// 如果 Antigravity 存在全局旧 quota_exhausted 且细分窗口均未耗尽，顺带清理
-		if existing, ok := ms.AutoDrains[scopeAll]; ok && existing.Reason == "quota_exhausted" {
+		if existing, ok := ms.AutoDrains[scopeAll]; ok && existing.Reason == "quota_exhausted" && existing.FromSnapshot {
 			if _, hasAll := scopes[scopeAll]; !hasAll {
 				delete(ms.AutoDrains, scopeAll)
 			}

@@ -388,6 +388,17 @@ func TestClassifyCLIErrorAntigravityQuotaAndSuspension(t *testing.T) {
 	if httpSt != 403 || rateLim || quotaExh || !authFail {
 		t.Fatalf("expected 403 authFailed for service disabled banner, got status=%d rateLim=%v quota=%v auth=%v", httpSt, rateLim, quotaExh, authFail)
 	}
+
+	// 4. 周额度 / 个人配额到达横幅 -> 归类为 429 rateLimited + quotaExhausted，并精确解析重置秒数
+	httpSt, rateLim, retrySec, quotaExh, authFail = ClassifyCLIError("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 17h12m20s.")
+	if httpSt != 429 || !rateLim || !quotaExh || authFail || retrySec != 17*3600+12*60+20 {
+		t.Fatalf("expected 429 quotaExhausted with 17h12m20s reset, got status=%d rateLim=%v retry=%d quota=%v auth=%v", httpSt, rateLim, retrySec, quotaExh, authFail)
+	}
+
+	httpSt, rateLim, retrySec, quotaExh, authFail = ClassifyCLIError("Individual quota reached. Resets in 12m20s.")
+	if httpSt != 429 || !rateLim || !quotaExh || authFail || retrySec != 12*60+20 {
+		t.Fatalf("expected 429 quotaExhausted with 12m20s reset, got status=%d rateLim=%v retry=%d quota=%v auth=%v", httpSt, rateLim, retrySec, quotaExh, authFail)
+	}
 }
 
 func TestScrubAntigravitySystemIdentity(t *testing.T) {

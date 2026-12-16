@@ -1183,7 +1183,7 @@ func parseAntigravityCLIUsageJSON(raw []byte) (windows []QuotaWindow, planTier s
 	for _, g := range groups {
 		groupName := normalizeAgyGroupName(g.Name)
 		for _, b := range g.Buckets {
-			if b.RemainingFraction == nil && b.RemainingPercentage == nil {
+			if b.RemainingFraction == nil && b.RemainingPercentage == nil && !b.Disabled {
 				continue
 			}
 			remain := 0.0
