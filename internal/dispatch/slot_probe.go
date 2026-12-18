@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/codefarmer4GDP/tokendos-worker/internal/config"
+	"github.com/codefarmer4GDP/tokendos-worker/internal/engine"
 	edgepb "github.com/codefarmer4GDP/tokendos-worker/internal/proto"
 )
 
@@ -32,11 +33,12 @@ type SlotTestResult struct {
 	Thinking    string               `json:"thinking,omitempty"`
 	ElapsedMs   int64                `json:"elapsed_ms"`
 	Usage       *edgepb.UsageReceipt `json:"usage,omitempty"`
-	OK          bool                 `json:"ok"`
-	Error       string               `json:"error,omitempty"`
-	ErrorCode   string               `json:"error_code,omitempty"`
-	HTTPStatus  int32                `json:"http_status,omitempty"`
-	Note        string               `json:"note,omitempty"`
+	OK           bool                 `json:"ok"`
+	Error        string               `json:"error,omitempty"`
+	ErrorCode    string               `json:"error_code,omitempty"`
+	HTTPStatus   int32                `json:"http_status,omitempty"`
+	AutoDisabled bool                 `json:"auto_disabled,omitempty"`
+	Note         string               `json:"note,omitempty"`
 }
 
 // ResolveTestModel 解析测试用模型：显式指定 > 账号配置的首个模型
@@ -193,6 +195,11 @@ func (p *Pool) TestSlot(ctx context.Context, slotID, prompt, model string) SlotT
 	}
 	if res.Error == "" && res.Reply == "" {
 		res.Error = "账号返回了空回复"
+	}
+	if res.Error != "" && cfg.Enabled && (engine.IsAccountSuspendedError(res.Error) || (res.HTTPStatus == 403 && strings.EqualFold(strings.TrimSpace(res.ErrorCode), "authentication_error"))) {
+		p.DisableSlotWithReason(slotID, res.Error)
+		res.AutoDisabled = true
+		res.Note = "检测到账号已被封禁或停用，已自动停用该账号"
 	}
 	res.OK = res.Error == ""
 	return res

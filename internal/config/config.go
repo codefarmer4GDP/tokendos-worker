@@ -75,6 +75,7 @@ type SlotConfig struct {
 	RhythmJitterMinMs int                `yaml:"rhythm_jitter_min_ms" json:"rhythm_jitter_min_ms"`
 	RhythmJitterMaxMs int                `yaml:"rhythm_jitter_max_ms" json:"rhythm_jitter_max_ms"`
 	Enabled           bool               `yaml:"enabled" json:"enabled"`
+	DisabledReason    string             `yaml:"disabled_reason,omitempty" json:"disabled_reason,omitempty"` // 自动停用原因（如账号封禁/ToS违规）
 	FastMode          bool               `yaml:"fast_mode,omitempty" json:"fast_mode,omitempty"` // Codex FAST 模式开关（开启后以 service_tier="fast" 加速推理）
 	UpstreamBaseURL   string             `yaml:"upstream_base_url" json:"upstream_base_url"`
 	UpstreamAPIKey    string             `yaml:"upstream_api_key" json:"upstream_api_key"`

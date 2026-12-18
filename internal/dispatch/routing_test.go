@@ -1492,3 +1492,113 @@ func TestPoolRuntimeWeeklyQuotaDrainNotClearedByHealthy5hSnapshot(t *testing.T) 
 		}
 	}
 }
+
+func TestPoolAutoDisablesSlotOn403ToSBanAndPersistsReason(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "accounts.yaml")
+	tosMsg := "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+
+	cfg := &config.WorkerConfig{
+		WorkerID: "w-tos-disable",
+		Inference: config.InferenceConfig{
+			Enabled:     true,
+			QueueWaitMs: 200,
+			Routing: config.RoutingConfig{
+				Strategy:            config.RoutingStrategySequential,
+				StickySession:       boolPtr(true),
+				MaxFailoverAttempts: 2,
+			},
+		},
+		Slots: []config.SlotConfig{
+			{SlotID: "agy-banned", EngineType: config.EngineAntigravityCLI, Models: []string{"gemini-4-neon"}, MaxConcurrency: 1, Enabled: true},
+			{SlotID: "agy-ok", EngineType: config.EngineAntigravityCLI, Models: []string{"gemini-4-neon"}, MaxConcurrency: 1, Enabled: true},
+		},
+	}
+
+	pool := New(cfg, cfgPath, func(slot config.SlotConfig) engine.Engine {
+		return &mockEngine{
+			slot: slot,
+			inferFn: func(ctx context.Context, req *edgepb.CanonicalRequest, emit engine.EventEmitter) error {
+				if slot.SlotID == "agy-banned" {
+					return emit(&edgepb.CanonicalEvent{
+						EventType: edgepb.EventError,
+						Error: &edgepb.ErrorDetail{
+							Code:        "authentication_error",
+							HTTPStatus:  403,
+							Message:     tosMsg,
+							AuthExpired: true,
+						},
+					})
+				}
+				_ = emit(&edgepb.CanonicalEvent{EventType: edgepb.EventTextDelta, Text: "ok-from-" + slot.SlotID})
+				return emit(&edgepb.CanonicalEvent{EventType: edgepb.EventFinish})
+			},
+		}
+	})
+	pool.saveAffinity("conv-tos", "agy-banned")
+
+	var gotText string
+	err := pool.Infer(context.Background(), &edgepb.CanonicalRequest{
+		RequestID:       "req-tos-1",
+		ConversationKey: "conv-tos",
+		Model:           "gemini-4-neon",
+	}, SelectionFilter{}, func(ev *edgepb.CanonicalEvent) error {
+		if ev.EventType == edgepb.EventTextDelta {
+			gotText += ev.Text
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected failover to agy-ok, got err=%v", err)
+	}
+	if gotText != "ok-from-agy-ok" {
+		t.Fatalf("expected reply from agy-ok, got %q", gotText)
+	}
+	if got := pool.lookupAffinity("conv-tos"); got != "agy-ok" {
+		t.Fatalf("expected affinity moved to agy-ok, got %q", got)
+	}
+
+	views := pool.ListSlotViews()
+	var bannedView *SlotView
+	for i := range views {
+		if views[i].Config.SlotID == "agy-banned" {
+			bannedView = &views[i]
+			break
+		}
+	}
+	if bannedView == nil {
+		t.Fatal("agy-banned missing from slot views")
+	}
+	if bannedView.Config.Enabled || bannedView.Runtime.Status != "DISABLED" {
+		t.Fatalf("expected agy-banned auto-disabled, got enabled=%v status=%q", bannedView.Config.Enabled, bannedView.Runtime.Status)
+	}
+	if bannedView.Config.DisabledReason != tosMsg || bannedView.Runtime.DisabledReason != tosMsg {
+		t.Fatalf("expected disabled_reason preserved, got cfg=%q rt=%q", bannedView.Config.DisabledReason, bannedView.Runtime.DisabledReason)
+	}
+	if !bannedView.Runtime.AutoDrained || len(bannedView.Runtime.AutoDrains) == 0 || bannedView.Runtime.AutoDrains[0].Until != "" {
+		t.Fatalf("expected persistent auth_error drain entry, got %+v", bannedView.Runtime)
+	}
+
+	// 重启从 accounts.yaml 重建 Pool 后仍保持停用与停用原因
+	reloadedCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	reloadedPool := New(reloadedCfg, cfgPath, nil)
+	for _, v := range reloadedPool.ListSlotViews() {
+		if v.Config.SlotID == "agy-banned" {
+			if v.Config.Enabled || v.Runtime.DisabledReason != tosMsg {
+				t.Fatalf("expected disabled state & reason persisted across restart, got %+v", v)
+			}
+		}
+	}
+
+	// 手动重新启用后，disabled_reason 与 auto_drains 应被清除
+	enabled := true
+	reEnabled, err := pool.ToggleSlot(context.Background(), "agy-banned", &enabled)
+	if err != nil {
+		t.Fatalf("ToggleSlot enable failed: %v", err)
+	}
+	if !reEnabled.Config.Enabled || reEnabled.Config.DisabledReason != "" || reEnabled.Runtime.DisabledReason != "" || reEnabled.Runtime.AutoDrained {
+		t.Fatalf("expected disabled_reason and auto_drains cleared on re-enable, got %+v", reEnabled)
+	}
+}

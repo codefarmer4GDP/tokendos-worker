@@ -2675,3 +2675,80 @@ func TestAdminRuntimeUpdateCheckAndBackgroundScheduler(t *testing.T) {
 	}
 }
 
+type tosErrTestEngine struct {
+	dummyEngine
+	errEv *edgepb.ErrorDetail
+}
+
+func (e *tosErrTestEngine) Infer(ctx context.Context, req *edgepb.CanonicalRequest, emit engine.EventEmitter) error {
+	return emit(&edgepb.CanonicalEvent{
+		EventType: edgepb.EventError,
+		Error:     e.errEv,
+	})
+}
+
+func TestAdminSlotTestAutoDisablesOn403ToSBanAndSurfacesReasonInUI(t *testing.T) {
+	tosMsg := "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+	cfg := &config.WorkerConfig{
+		WorkerID: "w-admin-tos",
+		Slots: []config.SlotConfig{{
+			SlotID:     "agy-tos-1",
+			Name:       "封禁测试号",
+			EngineType: config.EngineAntigravityCLI,
+			Models:     []string{"gemini-4-hydrogen"},
+			Enabled:    true,
+		}},
+	}
+	pool := dispatch.New(cfg, filepath.Join(t.TempDir(), "accounts.yaml"), func(slot config.SlotConfig) engine.Engine {
+		return &tosErrTestEngine{
+			dummyEngine: dummyEngine{slot: slot},
+			errEv: &edgepb.ErrorDetail{
+				Code:        "authentication_error",
+				HTTPStatus:  403,
+				Message:     tosMsg,
+				AuthExpired: true,
+			},
+		}
+	})
+	adm := NewServer("127.0.0.1:0", pool, nil)
+	ts := httptest.NewServer(adm.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/slots/agy-tos-1/test", "application/json", strings.NewReader(`{"prompt":"hi"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/slots/agy-tos-1/test failed: err=%v resp=%v", err, resp)
+	}
+	var testRes dispatch.SlotTestResult
+	_ = json.NewDecoder(resp.Body).Decode(&testRes)
+	resp.Body.Close()
+	if testRes.OK || !testRes.AutoDisabled || testRes.HTTPStatus != 403 {
+		t.Fatalf("expected auto_disabled 403 test failure, got %+v", testRes)
+	}
+
+	slResp, err := http.Get(ts.URL + "/api/slots")
+	if err != nil || slResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/slots failed: %v", err)
+	}
+	var slBody struct {
+		Slots []struct {
+			Config  config.SlotConfig       `json:"config"`
+			Runtime engine.SlotRuntimeState `json:"runtime"`
+		} `json:"slots"`
+	}
+	_ = json.NewDecoder(slResp.Body).Decode(&slBody)
+	slResp.Body.Close()
+	if len(slBody.Slots) != 1 || slBody.Slots[0].Config.Enabled || slBody.Slots[0].Runtime.DisabledReason != tosMsg {
+		t.Fatalf("expected slot disabled with reason in /api/slots, got %+v", slBody.Slots)
+	}
+
+	uiResp, _ := http.Get(ts.URL + "/")
+	uiBytes, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	uiStr := string(uiBytes)
+	for _, needle := range []string{"getSlotRuntimeErrorText", "异常停用", "账号异常已自动停用", "auto_disabled"} {
+		if !strings.Contains(uiStr, needle) {
+			t.Fatalf("expected UI HTML to contain %q", needle)
+		}
+	}
+}
+

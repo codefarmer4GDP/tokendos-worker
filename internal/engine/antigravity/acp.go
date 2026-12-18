@@ -49,6 +49,8 @@ const (
 	acpBannerErrPrefix2   = "⚠ this service has been disabled"
 	acpBannerErrPrefix3   = "\r\n⚠ this service has been disabled"
 	acpBannerErrPrefix4   = "this service has been disabled in this account"
+	acpBannerErrPrefix4N  = "\nthis service has been disabled in this account"
+	acpBannerErrPrefix4RN = "\r\nthis service has been disabled in this account"
 	acpBannerErrPrefix5   = "\n⚠ your antigravity access has been suspended"
 	acpBannerErrPrefix6   = "⚠ your antigravity access has been suspended"
 	acpBannerErrPrefix7   = "\r\n⚠ your antigravity access has been suspended"
@@ -150,6 +152,8 @@ var acpExecutorErrPrefixes = []string{
 	acpBannerErrPrefix2,
 	acpBannerErrPrefix3,
 	acpBannerErrPrefix4,
+	acpBannerErrPrefix4N,
+	acpBannerErrPrefix4RN,
 	acpBannerErrPrefix5,
 	acpBannerErrPrefix6,
 	acpBannerErrPrefix7,

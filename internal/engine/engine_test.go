@@ -584,6 +584,17 @@ func TestIsAuthFailureErrorAndClassifyCLIError(t *testing.T) {
 		if IsAuthFailureError(msg) {
 			t.Fatalf("must not classify %q as auth failure", msg)
 		}
+		if IsAccountSuspendedError(msg) {
+			t.Fatalf("must not classify %q as suspended error", msg)
+		}
+	}
+
+	tosMsg := "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+	if !IsAccountSuspendedError(tosMsg) {
+		t.Fatalf("expected IsAccountSuspendedError=true for ToS message")
+	}
+	if IsAccountSuspendedError("OAuth token has expired. Please run /login") {
+		t.Fatalf("must not classify 401 token expiry as account suspended error")
 	}
 }
 

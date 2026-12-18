@@ -247,3 +247,40 @@ func TestTestSlotAfterToggleDisabled(t *testing.T) {
 		t.Fatalf("expected ephemeral engine start & close, got starts=%d closes=%d", starts, closes)
 	}
 }
+
+func TestTestSlotAutoDisablesOn403ToSBan(t *testing.T) {
+	tosMsg := "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+	pool := newSlotProbePool(t, config.SlotConfig{
+		SlotID:     "agy-tos-test",
+		Name:       "封禁自测",
+		EngineType: config.EngineAntigravityCLI,
+		Models:     []string{"gemini-4-hydrogen"},
+		Enabled:    true,
+	}, func(ctx context.Context, req *edgepb.CanonicalRequest, emit engine.EventEmitter) error {
+		return emit(&edgepb.CanonicalEvent{
+			EventType: edgepb.EventError,
+			Error: &edgepb.ErrorDetail{
+				Code:        "authentication_error",
+				HTTPStatus:  403,
+				Message:     tosMsg,
+				AuthExpired: true,
+			},
+		})
+	})
+
+	res := pool.TestSlot(context.Background(), "agy-tos-test", "hi", "")
+	if res.OK {
+		t.Fatal("expected TestSlot to fail for ToS ban")
+	}
+	if !res.AutoDisabled || res.HTTPStatus != 403 {
+		t.Fatalf("expected AutoDisabled=true and HTTPStatus=403, got %+v", res)
+	}
+	if !strings.Contains(res.Note, "自动停用") {
+		t.Fatalf("expected auto-disable note, got %q", res.Note)
+	}
+
+	views := pool.ListSlotViews()
+	if len(views) != 1 || views[0].Config.Enabled || views[0].Runtime.Status != "DISABLED" || views[0].Runtime.DisabledReason != tosMsg {
+		t.Fatalf("expected slot auto-disabled with reason preserved, got %+v", views)
+	}
+}

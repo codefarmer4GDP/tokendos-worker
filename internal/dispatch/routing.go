@@ -324,7 +324,10 @@ func (p *Pool) MarkSlotAutoDrain(slotID, scope, reason, detail string, until tim
 	}
 	ms.ConsecutiveFailures++
 	effectiveUntil := until.UTC()
-	if effectiveUntil.IsZero() || !now.Before(effectiveUntil) {
+	if reason == "auth_error" && effectiveUntil.IsZero() {
+		// 鉴权/封禁类错误传入零值时保持持久摘流，直至人工恢复或重新登录成功
+		effectiveUntil = time.Time{}
+	} else if effectiveUntil.IsZero() || !now.Before(effectiveUntil) {
 		baseSec := routing.RateLimitCooldownSec
 		if baseSec <= 0 {
 			baseSec = config.DefaultRateLimitCooldownSec
@@ -371,6 +374,7 @@ func (p *Pool) ClearSlotAutoDrain(slotID string) {
 	ms.mu.Lock()
 	ms.AutoDrains = nil
 	ms.ConsecutiveFailures = 0
+	ms.Config.DisabledReason = ""
 	ms.mu.Unlock()
 	p.broadcastSlotEvent()
 }
@@ -717,6 +721,21 @@ func isOutputCanonicalEvent(ev *edgepb.CanonicalEvent) bool {
 	}
 }
 
+func isPermanentAccountBan(evErr *edgepb.ErrorDetail, goErr error) bool {
+	if evErr != nil {
+		if engine.IsAccountSuspendedError(evErr.Message) {
+			return true
+		}
+		if evErr.HTTPStatus == 403 && (evErr.AuthExpired || strings.EqualFold(strings.TrimSpace(evErr.Code), "authentication_error")) {
+			return true
+		}
+	}
+	if goErr != nil && engine.IsAccountSuspendedError(goErr.Error()) {
+		return true
+	}
+	return false
+}
+
 func classifyFailoverOutcome(evErr *edgepb.ErrorDetail, goErr error) (shouldSwitch bool, reason, detail string, until time.Time) {
 	now := time.Now().UTC()
 	if evErr != nil {
@@ -737,8 +756,8 @@ func classifyFailoverOutcome(evErr *edgepb.ErrorDetail, goErr error) (shouldSwit
 			return true, "rate_limited", evErr.Message, until
 		case evErr.HTTPStatus == 529 || evErr.HTTPStatus == 503:
 			return true, "overloaded", evErr.Message, until
-		case evErr.AuthExpired || evErr.HTTPStatus == 401 || authFail:
-			return true, "auth_error", evErr.Message, now.Add(5 * time.Minute)
+		case evErr.AuthExpired || evErr.HTTPStatus == 401 || authFail || isPermanentAccountBan(evErr, nil):
+			return true, "auth_error", evErr.Message, time.Time{}
 		case engine.IsModelUnavailableError(evErr.Message):
 			return true, "model_unavailable", evErr.Message, now.Add(30 * time.Minute)
 		}
@@ -756,8 +775,8 @@ func classifyFailoverOutcome(evErr *edgepb.ErrorDetail, goErr error) (shouldSwit
 			return true, "rate_limited", goErr.Error(), until
 		case httpSt == 503:
 			return true, "overloaded", goErr.Error(), until
-		case authFail || httpSt == 401:
-			return true, "auth_error", goErr.Error(), now.Add(5 * time.Minute)
+		case authFail || httpSt == 401 || isPermanentAccountBan(nil, goErr):
+			return true, "auth_error", goErr.Error(), time.Time{}
 		case engine.IsModelUnavailableError(goErr.Error()):
 			return true, "model_unavailable", goErr.Error(), now.Add(30 * time.Minute)
 		}

@@ -45,6 +45,7 @@ type SlotRuntimeState struct {
 	CapabilityTier       string               `json:"capability_tier"`
 	Models               []string             `json:"models"`
 	Status               string               `json:"status"`
+	DisabledReason       string               `json:"disabled_reason,omitempty"`
 	Cooling              bool                 `json:"cooling"`
 	ManualDrain          bool                 `json:"manual_drain"`
 	AutoDrained          bool                 `json:"auto_drained"`
@@ -82,6 +83,16 @@ func IsAuthFailureError(errMsg string) bool {
 	}
 	_, ok := classifyAuthFailure(lower)
 	return ok
+}
+
+// IsAccountSuspendedError 判断错误文本是否属于账号被封禁、停用或违反服务条款（不可靠刷新 Token 自愈）。
+func IsAccountSuspendedError(errMsg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	if lower == "" {
+		return false
+	}
+	status, ok := classifyAuthFailure(lower)
+	return ok && status == 403
 }
 
 func classifyAuthFailure(lower string) (int, bool) {

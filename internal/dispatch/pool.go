@@ -671,8 +671,11 @@ func (p *Pool) Infer(ctx context.Context, req *edgepb.CanonicalRequest, filter S
 
 			_, matchedLeft, capOK, _ := p.scanCandidateSlots(req.Model, filter, excluded)
 			hasFallbackSlot := len(matchedLeft) > 0 && len(capOK) > 0
-			// 瞬时过载（503/capacity）仅在存在其他可切换槽位时摘流，避免单账号因一次瞬时抖动被锁死 30s 导致其他会话连续 429
-			if outcome.reason != "overloaded" || hasFallbackSlot {
+			// 账号封禁/ToS 停用（403）直接自动停用槽位并持久化停用原因，防止后续继续被调度
+			if outcome.reason == "auth_error" && outcome.permanentBan {
+				p.DisableSlotWithReason(chosenCfg.SlotID, outcome.detail)
+			} else if outcome.reason != "overloaded" || hasFallbackSlot {
+				// 瞬时过载（503/capacity）仅在存在其他可切换槽位时摘流，避免单账号因一次瞬时抖动被锁死 30s 导致其他会话连续 429
 				p.MarkSlotAutoDrain(chosenCfg.SlotID, scope, outcome.reason, outcome.detail, outcome.until)
 				p.clearAffinityForSlot(req.ConversationKey, chosenCfg.SlotID)
 			}
@@ -800,6 +803,7 @@ type inferAttemptOutcome struct {
 	emittedOutput bool
 	hadAnyError   bool
 	shouldSwitch  bool
+	permanentBan  bool
 	reason        string
 	detail        string
 	until         time.Time
@@ -833,6 +837,7 @@ func (p *Pool) inferOnce(ctx context.Context, req *edgepb.CanonicalRequest, chos
 				if !outcome.emittedOutput {
 					if sw, reason, detail, until := classifyFailoverOutcome(ev.Error, nil); sw {
 						outcome.shouldSwitch = true
+						outcome.permanentBan = isPermanentAccountBan(ev.Error, nil)
 						outcome.reason = reason
 						outcome.detail = detail
 						outcome.until = until
@@ -864,6 +869,7 @@ func (p *Pool) inferOnce(ctx context.Context, req *edgepb.CanonicalRequest, chos
 	if !outcome.emittedOutput && !outcome.shouldSwitch && outcome.err != nil {
 		if sw, reason, detail, until := classifyFailoverOutcome(nil, outcome.err); sw {
 			outcome.shouldSwitch = true
+			outcome.permanentBan = isPermanentAccountBan(nil, outcome.err)
 			outcome.reason = reason
 			outcome.detail = detail
 			outcome.until = until
@@ -1186,6 +1192,7 @@ func (p *Pool) ListSlotViews() []SlotView {
 			}
 		}
 		rt.Cooling = cooling
+		rt.DisabledReason = strings.TrimSpace(sc.DisabledReason)
 		rt.ManualDrain = manualDrain
 		rt.AutoDrained = autoDrained
 		rt.PartialDrained = partialDrained
@@ -1772,6 +1779,7 @@ func (p *Pool) SetSlotDrain(ctx context.Context, slotID string, draining bool) (
 		ms.Cooling = false
 		ms.AutoDrains = nil
 		ms.ConsecutiveFailures = 0
+		ms.Config.DisabledReason = ""
 	}
 	ms.mu.Unlock()
 	if !draining {
@@ -1785,6 +1793,61 @@ func (p *Pool) SetSlotDrain(ctx context.Context, slotID string, draining bool) (
 		}
 	}
 	return SlotView{}, nil
+}
+
+// DisableSlotWithReason 因封禁或服务条款停用等不可自愈原因自动停用指定账号并持久化停用原因
+func (p *Pool) DisableSlotWithReason(slotID, reason string) {
+	sid := strings.TrimSpace(slotID)
+	if sid == "" {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "账号已被封禁或停用"
+	}
+
+	p.mu.Lock()
+	ms, ok := p.slots[sid]
+	if !ok || ms == nil {
+		p.mu.Unlock()
+		return
+	}
+
+	now := time.Now().UTC()
+	ms.mu.Lock()
+	ms.Config.Enabled = false
+	ms.Config.DisabledReason = reason
+	if ms.AutoDrains == nil {
+		ms.AutoDrains = make(map[string]autoDrainEntry)
+	}
+	ms.AutoDrains[scopeAll] = autoDrainEntry{
+		Scope:     scopeAll,
+		Reason:    "auth_error",
+		Detail:    reason,
+		Until:     time.Time{},
+		UpdatedAt: now,
+	}
+	eng := ms.Engine
+	ms.Engine = nil
+	sc := ms.Config
+	ms.mu.Unlock()
+
+	for i := range p.cfg.Slots {
+		if p.cfg.Slots[i].SlotID == sid {
+			p.cfg.Slots[i] = sc
+			break
+		}
+	}
+	if p.cfgPath != "" {
+		_ = config.Save(p.cfgPath, p.cfg)
+	}
+	p.mu.Unlock()
+
+	p.clearAllAffinityForSlot(sid)
+	p.broadcastSlotEvent()
+	if eng != nil {
+		_ = eng.Close()
+	}
 }
 
 // ToggleSlot 切换槽位启停状态
@@ -1801,8 +1864,19 @@ func (p *Pool) ToggleSlot(ctx context.Context, slotID string, enabled *bool) (Sl
 		newEnabled = *enabled
 	}
 	ms.Config.Enabled = newEnabled
+	if newEnabled {
+		ms.Config.DisabledReason = ""
+		ms.ManualDrain = false
+		ms.Cooling = false
+		ms.AutoDrains = nil
+		ms.ConsecutiveFailures = 0
+	} else if ms.Config.DisabledReason != "" {
+		// 手动停用时清理旧的自动停用原因，避免混用原因文案
+		ms.Config.DisabledReason = ""
+	}
+	var closeEng engine.Engine
 	if !newEnabled && ms.Engine != nil {
-		_ = ms.Engine.Close()
+		closeEng = ms.Engine
 		ms.Engine = nil
 	} else if newEnabled && ms.Engine == nil {
 		ms.Engine = p.createEngine(ms.Config)
@@ -1821,6 +1895,9 @@ func (p *Pool) ToggleSlot(ctx context.Context, slotID string, enabled *bool) (Sl
 		_ = config.Save(p.cfgPath, p.cfg)
 	}
 	p.mu.Unlock()
+	if closeEng != nil {
+		_ = closeEng.Close()
+	}
 	p.broadcastSlotEvent()
 
 	for _, v := range p.ListSlotViews() {
@@ -1848,6 +1925,7 @@ func (p *Pool) ReloadSlotCredentials(ctx context.Context, slotID string) (bool, 
 	ms.Cooling = false
 	ms.AutoDrains = nil
 	ms.ConsecutiveFailures = 0
+	ms.Config.DisabledReason = ""
 	enabled := ms.Config.Enabled
 	eng := ms.Engine
 	ms.mu.Unlock()

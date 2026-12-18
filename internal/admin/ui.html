@@ -4414,8 +4414,27 @@
       return 'ONLINE';
     }
 
+    function getSlotRuntimeErrorText(cfg, rt, quota) {
+      const disReason = String(rt?.disabled_reason || cfg?.disabled_reason || '').trim();
+      if (disReason) return disReason;
+      const drains = Array.isArray(rt?.auto_drains) ? rt.auto_drains : [];
+      const authDrain = drains.find(d => d.reason === 'auth_error' && String(d.detail || '').trim());
+      if (authDrain) return String(authDrain.detail).trim();
+      if (quota?.source === 'error' && quota?.auth_invalid && quota?.error) {
+        return String(quota.error).trim();
+      }
+      return '';
+    }
+
     function slotStatusPill(cfg, rt) {
-      if (!cfg.enabled || rt.status === 'DISABLED' || rt.status === 'STOPPED') return { cls: 'err', text: '已停用' };
+      const disReason = String(rt?.disabled_reason || cfg?.disabled_reason || '').trim();
+      if (!cfg.enabled || rt.status === 'DISABLED' || rt.status === 'STOPPED') {
+        return {
+          cls: 'err',
+          text: disReason ? '异常停用' : '已停用',
+          title: disReason || rt?.drain_reason || '账号已停用'
+        };
+      }
       if (rt.manual_drain || rt.status === 'DRAINING') return { cls: 'warn', text: '摘流中' };
       if (rt.auto_drained) {
         const drains = Array.isArray(rt.auto_drains) ? rt.auto_drains : [];
@@ -4984,6 +5003,9 @@
       const ipConflict = cfg.enabled && cfg.engine_type !== 'HTTP_PASSTHROUGH' && ipHash && (ipGroups.get(conflictKey)?.length || 0) > 1;
       const proxyLabel = item.redacted_proxy && item.redacted_proxy !== 'direct' ? item.redacted_proxy : '本机直连';
       const tierBadgeText = planTier || `${meta.short} · ${rt.capability_tier || 'L1'}`;
+      const runtimeErr = getSlotRuntimeErrorText(cfg, rt, quota);
+      const quotaShowsSameAuthErr = quota?.source === 'error' && !(Array.isArray(quota?.windows) && quota.windows.length > 0) && Boolean(quota?.auth_invalid) && runtimeErr === String(quota?.error || '').trim();
+      const showRuntimeErrBanner = Boolean(runtimeErr) && !quotaShowsSameAuthErr;
       const fetchedLabel = quota?.fetched_at
         ? `刷新时间: ${formatExactTime(quota.fetched_at)}`
         : formatActiveWindow(cfg.active_window);
@@ -5022,6 +5044,16 @@
 
           <!-- Codex 重置按钮与重置卡到期时间（参考截图 1） -->
           ${renderCodexResetSectionHTML(item, quota)}
+
+          ${showRuntimeErrBanner ? `
+          <div class="quota-cell danger-cell" style="margin-bottom:8px;padding:8px 10px;" title="${esc(runtimeErr)}">
+            <div class="quota-top">
+              <span class="quota-name">${!cfg.enabled ? '账号异常已自动停用' : '账号鉴权异常（已自动摘流）'}</span>
+              <span class="quota-val err">${!cfg.enabled ? '已停用' : '鉴权失效'}</span>
+            </div>
+            <div class="quota-sub" style="white-space:normal;word-break:break-word;">${esc(runtimeErr)}</div>
+          </div>
+          ` : ''}
 
           <!-- 中间多窗口配额网格 -->
           ${renderQuotaGridHTML(item, quota, ipConflict)}
@@ -5121,6 +5153,7 @@
           || state.inferenceConfig?.routing?.strategy === 'sequential'
           || state.slots.some(s => Number(s?.config?.priority || 0) !== 0);
         const checked = state.selectedSlotIds.has(slotId);
+        const runtimeErr = getSlotRuntimeErrorText(cfg, rt, quota);
         const windows = Array.isArray(quota?.windows) ? quota.windows : [];
         const quotaHTML = windows.length
           ? windows.map(w => {
@@ -5151,7 +5184,7 @@
             <td><input type="checkbox" class="card-check" ${checked ? 'checked' : ''} data-slot-id="${esc(slotId)}" onchange="toggleSlotSelection(this.dataset.slotId, this.checked)" /></td>
             <td><strong>${esc(displayName)}</strong>${accountEmail && accountEmail !== displayName ? ` <div class="muted" style="font-size:11px;">${esc(accountEmail)}</div>` : ''}${showPriorityTag ? ` <span class="mini-tag" title="路由优先级：数字越小越优先（默认 0）">P${prio}</span>` : ''}${tagsCellHTML}</td>
             <td><span class="pill blue">${esc(quota?.plan_tier || meta.short)}</span>${isCodex && cfg.fast_mode ? ' <span class="pill warn" title="已开启 OpenAI Codex FAST 快速推理模式 (service_tier=fast)">FAST</span>' : ''}</td>
-            <td><span class="pill ${stPill.cls}" title="${esc(stPill.title || '')}">${esc(stPill.text)}</span>${renderAutoDrainTagsHTML(rt)}</td>
+            <td><span class="pill ${stPill.cls}" title="${esc(stPill.title || '')}">${esc(stPill.text)}</span>${renderAutoDrainTagsHTML(rt)}${runtimeErr ? `<div class="quota-val err" style="font-size:11px;margin-top:4px;max-width:260px;white-space:normal;word-break:break-word;" title="${esc(runtimeErr)}">${esc(runtimeErr)}</div>` : ''}</td>
             <td>${quotaHTML}${codexExtraHTML}</td>
             <td>${rt.active_streams || 0} / ${cfg.max_concurrency || 1}</td>
             <td title="${esc(models.join(', '))}">${models.length} 个 <span class="muted">${esc(models.slice(0, 2).join(', '))}</span></td>
@@ -8985,6 +9018,9 @@
           showFeedback(`账号 ${data.display_name || slotId} 测试通过`, 'ok');
         } else {
           showFeedback(`账号 ${data.display_name || slotId} 测试失败: ${data.error || '未知错误'}`, 'err');
+          if (data.auto_disabled) {
+            await refreshAll();
+          }
         }
       } catch (err) {
         setSlotTestStatus(`测试请求失败：${err.message}`, 'err');
