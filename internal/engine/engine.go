@@ -531,23 +531,31 @@ func buildAntigravityToolBridgePrompt(tools []*edgepb.ToolDef, acpDirect bool) s
 
 	const maxBridgeBytes = 8000
 	const maxDetailedTools = 60
+	wireNames := BuildVirtualMCPToolWireNames(tools)
 	var overflowNames []string
 	for i, t := range tools {
 		if t == nil || strings.TrimSpace(t.Name) == "" {
 			continue
 		}
-		displayName := t.Name
+		wireName := ""
+		if i < len(wireNames) {
+			wireName = wireNames[i]
+		}
+		if wireName == "" {
+			wireName = SanitizeMCPToolName(t.Name)
+		}
+		if wireName == "" {
+			continue
+		}
+		displayName := wireName
 		if acpDirect {
-			displayName = "mcp_td_" + strings.TrimSpace(t.Name)
+			displayName = "mcp_td_" + wireName
 		}
 		if i >= maxDetailedTools {
 			overflowNames = append(overflowNames, displayName)
 			continue
 		}
-		sig := formatCompactToolSignature(t)
-		if acpDirect {
-			sig = "- " + displayName + strings.TrimPrefix(sig, "- "+t.Name)
-		}
+		sig := formatCompactToolSignature(t, displayName)
 		line := sig + "\n"
 		if sb.Len()+len(line) > maxBridgeBytes-160 {
 			overflowNames = append(overflowNames, displayName)
@@ -574,17 +582,20 @@ const (
 	maxSchemaCompactDepth = 6
 )
 
-func formatCompactToolSignature(t *edgepb.ToolDef) string {
+func formatCompactToolSignature(t *edgepb.ToolDef, wireName string) string {
+	if strings.TrimSpace(wireName) == "" {
+		wireName = t.Name
+	}
 	var root map[string]any
 	if strings.TrimSpace(t.InputSchemaJSON) != "" {
 		_ = json.Unmarshal([]byte(t.InputSchemaJSON), &root)
 	}
 	if len(root) == 0 {
-		return fmt.Sprintf("- %s()", t.Name)
+		return fmt.Sprintf("- %s()", wireName)
 	}
 	props, reqSet, strict := extractCompactObjectSchema(root, root, nil)
 	if len(props) == 0 {
-		return fmt.Sprintf("- %s()", t.Name)
+		return fmt.Sprintf("- %s()", wireName)
 	}
 
 	var sig string
@@ -594,7 +605,7 @@ func formatCompactToolSignature(t *edgepb.ToolDef) string {
 		if strict {
 			suffix = "!"
 		}
-		sig = fmt.Sprintf("- %s(%s)%s", t.Name, strings.Join(fields, ", "), suffix)
+		sig = fmt.Sprintf("- %s(%s)%s", wireName, strings.Join(fields, ", "), suffix)
 		if len(sig) <= maxSingleToolSigBytes {
 			return sig
 		}

@@ -250,6 +250,58 @@ func TestBuildAntigravityToolBridgePrompt(t *testing.T) {
 	}
 }
 
+func TestVirtualMCPToolWireNamesDisambiguateNamespaceCollisions(t *testing.T) {
+	tools := []*edgepb.ToolDef{
+		{Name: "Read", InputSchemaJSON: `{"type":"object","properties":{"path":{"type":"string"}}}`},
+		{Name: "js", NamespaceName: "mcp__artifact_session", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js", NamespaceName: "mcp__cua_repl", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js", NamespaceName: "mcp__node_repl", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js_reset", NamespaceName: "mcp__cua_repl", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js_reset", NamespaceName: "mcp__node_repl", InputSchemaJSON: `{"type":"object"}`},
+	}
+	wire := BuildVirtualMCPToolWireNames(tools)
+	want := []string{
+		"Read",
+		"mcp__artifact_session__js",
+		"mcp__cua_repl__js",
+		"mcp__node_repl__js",
+		"mcp__cua_repl__js_reset",
+		"mcp__node_repl__js_reset",
+	}
+	if len(wire) != len(want) {
+		t.Fatalf("unexpected wire name count: %v", wire)
+	}
+	seen := make(map[string]bool)
+	for i, w := range wire {
+		if w != want[i] {
+			t.Fatalf("wire[%d]=%q, want %q (all=%v)", i, w, want[i], wire)
+		}
+		if seen[w] {
+			t.Fatalf("duplicate wire name %q in %v", w, wire)
+		}
+		seen[w] = true
+	}
+
+	if got := ResolveVirtualMCPTool(tools, "mcp__cua_repl__js"); got == nil || got.NamespaceName != "mcp__cua_repl" || got.Name != "js" {
+		t.Fatalf("expected mcp__cua_repl__js resolved to namespace tool, got %+v", got)
+	}
+	if got := ResolveVirtualMCPTool(tools, "mcp__td__Read"); got == nil || got.Name != "Read" {
+		t.Fatalf("expected legacy prefixed Read resolved, got %+v", got)
+	}
+	if got := ResolveVirtualMCPTool(tools, "mcp_td_mcp__node_repl__js"); got == nil || got.NamespaceName != "mcp__node_repl" {
+		t.Fatalf("expected ACP prefixed wire name resolved, got %+v", got)
+	}
+
+	streamPrompt := BuildAntigravityToolBridgePrompt(tools)
+	if !strings.Contains(streamPrompt, "- mcp__cua_repl__js(") {
+		t.Fatalf("expected stream-json bridge prompt to expose disambiguated wire name, got %s", streamPrompt)
+	}
+	acpPrompt := BuildAntigravityACPToolBridgePrompt(tools)
+	if !strings.Contains(acpPrompt, "mcp_td_mcp__node_repl__js(") {
+		t.Fatalf("expected ACP bridge prompt to expose disambiguated mcp_td_ wire name, got %s", acpPrompt)
+	}
+}
+
 func TestBuildAntigravityToolBridgePromptNestedSchemas(t *testing.T) {
 	tools := []*edgepb.ToolDef{
 		{

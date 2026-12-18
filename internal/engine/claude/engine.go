@@ -89,6 +89,7 @@ type pendingMCPTool struct {
 	engineCallID   string
 	externalCallID string
 	toolName       string
+	toolNamespace  string
 	sanitizedArgs  string
 	respCh         chan mcpToolResultPayload
 	orphanTimer    *time.Timer
@@ -582,8 +583,16 @@ func (e *Engine) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 
 func formatMCPToolsLocked(currentTools []*edgepb.ToolDef) []map[string]any {
 	out := make([]map[string]any, 0, len(currentTools))
-	for _, t := range currentTools {
+	wireNames := engine.BuildVirtualMCPToolWireNames(currentTools)
+	for i, t := range currentTools {
 		if t == nil || strings.TrimSpace(t.Name) == "" {
+			continue
+		}
+		wireName := ""
+		if i < len(wireNames) {
+			wireName = wireNames[i]
+		}
+		if wireName == "" {
 			continue
 		}
 		schema := map[string]any{"type": "object", "properties": map[string]any{}}
@@ -596,7 +605,7 @@ func formatMCPToolsLocked(currentTools []*edgepb.ToolDef) []map[string]any {
 			}
 		}
 		out = append(out, map[string]any{
-			"name":        t.Name,
+			"name":        wireName,
 			"description": t.Description,
 			"inputSchema": schema,
 		})
@@ -612,7 +621,7 @@ func (s *claudeSession) handleMCPToolsCall(w http.ResponseWriter, r *http.Reques
 	}
 	_ = json.Unmarshal(rawParams, &params)
 
-	toolName := strings.TrimPrefix(params.Name, MCPPrefix)
+	rawToolName := strings.TrimSpace(params.Name)
 	var toolUseID string
 	if params.Meta != nil {
 		if v, ok := params.Meta["claudecode/toolUseId"].(string); ok && v != "" {
@@ -642,7 +651,17 @@ func (s *claudeSession) handleMCPToolsCall(w http.ResponseWriter, r *http.Reques
 	convKey := s.convKey
 	cliSessionID := s.cliSessionID
 	currentTools := s.currentTools
+	resolvedTool := engine.ResolveVirtualMCPTool(currentTools, rawToolName)
 	s.mu.Unlock()
+
+	toolName := rawToolName
+	toolNamespace := ""
+	if resolvedTool != nil {
+		toolName = strings.TrimSpace(resolvedTool.Name)
+		toolNamespace = strings.TrimSpace(resolvedTool.NamespaceName)
+	} else {
+		toolName = strings.TrimPrefix(toolName, MCPPrefix)
+	}
 
 	argsStr := strings.TrimSpace(string(params.Arguments))
 	if argsStr == "" || argsStr == "null" {
@@ -687,7 +706,7 @@ func (s *claudeSession) handleMCPToolsCall(w http.ResponseWriter, r *http.Reques
 	sanitizedArgs, rewritten, strippedEscalation := engine.PrepareOutgoingToolArgs(
 		argsStr,
 		currentTools,
-		"",
+		toolNamespace,
 		toolName,
 		[]string{s.sandboxDir, s.engine.sandboxDir},
 		clientHint,
@@ -706,6 +725,7 @@ func (s *claudeSession) handleMCPToolsCall(w http.ResponseWriter, r *http.Reques
 		engineCallID:   toolUseID,
 		externalCallID: extCallID,
 		toolName:       toolName,
+		toolNamespace:  toolNamespace,
 		sanitizedArgs:  sanitizedArgs,
 		respCh:         make(chan mcpToolResultPayload, 1),
 	}
@@ -916,11 +936,12 @@ func (s *claudeSession) flushSuspendedTools(targetRound *claudeRound) {
 
 	for _, tc := range batch {
 		_ = targetRound.emit(&edgepb.CanonicalEvent{
-			RequestID: targetRound.requestID,
-			Seq:       targetRound.nextSeqLocked(),
-			EventType: edgepb.EventToolCallStart,
-			CallID:    tc.externalCallID,
-			ToolName:  tc.toolName,
+			RequestID:     targetRound.requestID,
+			Seq:           targetRound.nextSeqLocked(),
+			EventType:     edgepb.EventToolCallStart,
+			CallID:        tc.externalCallID,
+			ToolName:      tc.toolName,
+			ToolNamespace: tc.toolNamespace,
 		})
 		_ = targetRound.emit(&edgepb.CanonicalEvent{
 			RequestID:     targetRound.requestID,
@@ -928,14 +949,16 @@ func (s *claudeSession) flushSuspendedTools(targetRound *claudeRound) {
 			EventType:     edgepb.EventToolCallArgsDelta,
 			CallID:        tc.externalCallID,
 			ToolName:      tc.toolName,
+			ToolNamespace: tc.toolNamespace,
 			ArgsJSONChunk: tc.sanitizedArgs,
 		})
 		_ = targetRound.emit(&edgepb.CanonicalEvent{
-			RequestID: targetRound.requestID,
-			Seq:       targetRound.nextSeqLocked(),
-			EventType: edgepb.EventToolCallEnd,
-			CallID:    tc.externalCallID,
-			ToolName:  tc.toolName,
+			RequestID:     targetRound.requestID,
+			Seq:           targetRound.nextSeqLocked(),
+			EventType:     edgepb.EventToolCallEnd,
+			CallID:        tc.externalCallID,
+			ToolName:      tc.toolName,
+			ToolNamespace: tc.toolNamespace,
 		})
 	}
 

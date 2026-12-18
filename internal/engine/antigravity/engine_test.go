@@ -1327,6 +1327,90 @@ func TestAntigravityStripsOrphanEscalationJustification(t *testing.T) {
 	}
 }
 
+func TestAntigravityMCPToolCallResolvesNamespaceCollision(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng := New(config.SlotConfig{
+		SlotID:     "agy-ns-test",
+		EngineType: config.EngineAntigravityCLI,
+		HomeDir:    tmpDir,
+		Enabled:    true,
+	})
+	eng.toolBatchDebounce = 10 * time.Millisecond
+	defer eng.Close()
+
+	tools := []*edgepb.ToolDef{
+		{Name: "js", NamespaceName: "mcp__artifact_session", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js", NamespaceName: "mcp__cua_repl", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js", NamespaceName: "mcp__node_repl", InputSchemaJSON: `{"type":"object"}`},
+	}
+	sess := &agySession{
+		engine:            eng,
+		id:                "sess-ns-1",
+		convKey:           "conv-ns-1",
+		sandboxDir:        filepath.Join(tmpDir, "sb"),
+		currentTools:      tools,
+		dispatchedPending: make(map[string]*pendingMCPTool),
+		seenClientCallIDs: make(map[string]bool),
+	}
+	defer sess.abortAllPendingTools("test done")
+
+	var mu sync.Mutex
+	var startEv *edgepb.CanonicalEvent
+	round := &agyRound{
+		sess:       sess,
+		requestID:  "req-ns",
+		model:      "gemini-4-hydrogen-high",
+		stopFilter: engine.NewStopSequenceFilter(nil),
+		doneCh:     make(chan error, 1),
+		emit: func(ev *edgepb.CanonicalEvent) error {
+			if ev.EventType == edgepb.EventToolCallStart {
+				mu.Lock()
+				cp := *ev
+				startEv = &cp
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+	sess.mu.Lock()
+	sess.activeRound = round
+	sess.mu.Unlock()
+
+	rawParams, _ := json.Marshal(map[string]any{
+		"name":      "mcp__cua_repl__js",
+		"arguments": json.RawMessage(`{"code":"1+1"}`),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	doneHTTP := make(chan struct{})
+	go func() {
+		defer close(doneHTTP)
+		sess.handleMCPToolsCall(rec, httpReq, 1, rawParams)
+	}()
+
+	select {
+	case err := <-round.doneCh:
+		if err != nil {
+			t.Fatalf("round failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for antigravity tool batch flush")
+	}
+	cancel()
+	<-doneHTTP
+
+	mu.Lock()
+	defer mu.Unlock()
+	if startEv == nil {
+		t.Fatal("expected tool call start event")
+	}
+	if startEv.ToolName != "js" || startEv.ToolNamespace != "mcp__cua_repl" {
+		t.Fatalf("expected original name js with namespace mcp__cua_repl, got name=%q namespace=%q", startEv.ToolName, startEv.ToolNamespace)
+	}
+}
+
 func TestAntigravityToolFlushWaitsForLateStepUpdateUsage(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix mock agy script test")

@@ -158,6 +158,7 @@ type pendingMCPTool struct {
 	engineCallID   string
 	externalCallID string
 	toolName       string
+	toolNamespace  string
 	sanitizedArgs  string
 	respCh         chan mcpToolResultPayload
 	orphanTimer    *time.Timer
@@ -972,17 +973,20 @@ func (s *agySession) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, 
 	}
 	_ = json.Unmarshal(rawParams, &params)
 
-	toolName := strings.TrimPrefix(params.Name, MCPPrefix)
-	toolName = strings.TrimPrefix(toolName, "td/")
-	toolName = strings.TrimPrefix(toolName, "td_")
+	rawToolName := strings.TrimSpace(params.Name)
 	s.mu.Lock()
-	for _, td := range s.currentTools {
-		if td != nil && sanitizeMCPToolName(td.Name) == toolName {
-			toolName = strings.TrimSpace(td.Name)
-			break
-		}
-	}
+	resolvedTool := engine.ResolveVirtualMCPTool(s.currentTools, rawToolName)
 	s.mu.Unlock()
+	toolName := rawToolName
+	toolNamespace := ""
+	if resolvedTool != nil {
+		toolName = strings.TrimSpace(resolvedTool.Name)
+		toolNamespace = strings.TrimSpace(resolvedTool.NamespaceName)
+	} else {
+		toolName = strings.TrimPrefix(toolName, MCPPrefix)
+		toolName = strings.TrimPrefix(toolName, "td/")
+		toolName = strings.TrimPrefix(toolName, "td_")
+	}
 
 	var engineCallID string
 	var metaConvID string
@@ -1088,7 +1092,7 @@ func (s *agySession) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, 
 	sanitizedArgs, rewritten, strippedEscalation := engine.PrepareOutgoingToolArgs(
 		argsStr,
 		currentTools,
-		"",
+		toolNamespace,
 		toolName,
 		[]string{s.sandboxDir, s.engine.sandboxDir},
 		clientHint,
@@ -1120,6 +1124,7 @@ func (s *agySession) handleMCPToolsCall(w http.ResponseWriter, r *http.Request, 
 		engineCallID:   engineCallID,
 		externalCallID: extCallID,
 		toolName:       toolName,
+		toolNamespace:  toolNamespace,
 		sanitizedArgs:  sanitizedArgs,
 		respCh:         make(chan mcpToolResultPayload, 1),
 	}
@@ -1402,6 +1407,7 @@ func (s *agySession) flushSuspendedTools(targetRound *agyRound) {
 			EventType:             edgepb.EventToolCallStart,
 			CallID:                tc.externalCallID,
 			ToolName:              tc.toolName,
+			ToolNamespace:         tc.toolNamespace,
 			ZeroUsageContinuation: zeroUsageContinuation,
 		})
 		_ = targetRound.emit(&edgepb.CanonicalEvent{
@@ -1410,14 +1416,16 @@ func (s *agySession) flushSuspendedTools(targetRound *agyRound) {
 			EventType:     edgepb.EventToolCallArgsDelta,
 			CallID:        tc.externalCallID,
 			ToolName:      tc.toolName,
+			ToolNamespace: tc.toolNamespace,
 			ArgsJSONChunk: tc.sanitizedArgs,
 		})
 		_ = targetRound.emit(&edgepb.CanonicalEvent{
-			RequestID: targetRound.requestID,
-			Seq:       targetRound.nextSeqLocked(),
-			EventType: edgepb.EventToolCallEnd,
-			CallID:    tc.externalCallID,
-			ToolName:  tc.toolName,
+			RequestID:     targetRound.requestID,
+			Seq:           targetRound.nextSeqLocked(),
+			EventType:     edgepb.EventToolCallEnd,
+			CallID:        tc.externalCallID,
+			ToolName:      tc.toolName,
+			ToolNamespace: tc.toolNamespace,
 		})
 	}
 

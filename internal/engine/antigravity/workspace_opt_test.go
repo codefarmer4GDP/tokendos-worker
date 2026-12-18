@@ -237,3 +237,35 @@ func TestFormatCompactMCPToolsSanitizesNamesAndGeminiSchemas(t *testing.T) {
 		t.Fatalf("expected union type normalized to integer, got %v", props["union"])
 	}
 }
+
+func TestFormatCompactMCPToolsDisambiguatesNamespaceCollisions(t *testing.T) {
+	tools := []*edgepb.ToolDef{
+		{Name: "js", NamespaceName: "mcp__artifact_session", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js", NamespaceName: "mcp__cua_repl", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "js", NamespaceName: "mcp__node_repl", InputSchemaJSON: `{"type":"object"}`},
+		{Name: "Read", InputSchemaJSON: `{"type":"object"}`},
+	}
+	formatted := FormatCompactMCPTools(tools, DefaultMCPToolTokenBudget)
+	if len(formatted) != 4 {
+		t.Fatalf("expected 4 tools, got %d", len(formatted))
+	}
+	got := make([]string, 0, len(formatted))
+	seen := make(map[string]bool)
+	for _, entry := range formatted {
+		name, _ := entry["name"].(string)
+		if name == "" {
+			t.Fatalf("empty tool name in %v", formatted)
+		}
+		if seen[name] {
+			t.Fatalf("duplicate MCP tool name %q (agy/Claude resolves it as mcp_td_%s twice)", name, name)
+		}
+		seen[name] = true
+		got = append(got, name)
+	}
+	want := []string{"mcp__artifact_session__js", "mcp__cua_repl__js", "mcp__node_repl__js", "Read"}
+	for i, w := range want {
+		if got[i] != w {
+			t.Fatalf("formatted[%d]=%q, want %q (all=%v)", i, got[i], w, got)
+		}
+	}
+}

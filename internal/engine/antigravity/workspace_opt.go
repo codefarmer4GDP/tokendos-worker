@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/codefarmer4GDP/tokendos-worker/internal/engine"
 	edgepb "github.com/codefarmer4GDP/tokendos-worker/internal/proto"
 )
 
@@ -137,27 +138,6 @@ func writeFileIfChanged(path string, data []byte, perm os.FileMode) error {
 	return os.WriteFile(path, data, perm)
 }
 
-func sanitizeMCPToolName(name string) string {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(trimmed))
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		switch {
-		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-':
-			b.WriteByte(c)
-		case c == '/' || c == ':':
-			b.WriteString("__")
-		default:
-			b.WriteByte('_')
-		}
-	}
-	return b.String()
-}
-
 // estimateAgyTokens 按 agy 源码口径 ceil(UTF-8 bytes / 3) 估算字符串 token 数。
 func estimateAgyTokens(s string) int {
 	if s == "" {
@@ -186,8 +166,16 @@ func FormatCompactMCPTools(currentTools []*edgepb.ToolDef, tokenBudget int) []ma
 		tokenBudget = DefaultMCPToolTokenBudget
 	}
 	out := make([]map[string]any, 0, len(currentTools))
-	for _, t := range currentTools {
+	wireNames := engine.BuildVirtualMCPToolWireNames(currentTools)
+	for i, t := range currentTools {
 		if t == nil || strings.TrimSpace(t.Name) == "" {
+			continue
+		}
+		wireName := ""
+		if i < len(wireNames) {
+			wireName = wireNames[i]
+		}
+		if wireName == "" {
 			continue
 		}
 		schema := map[string]any{"type": "object", "properties": map[string]any{}}
@@ -206,7 +194,7 @@ func FormatCompactMCPTools(currentTools []*edgepb.ToolDef, tokenBudget int) []ma
 		}
 		desc := compactToolDescription(t.Description, maxSingleToolDescBytes)
 		entry := map[string]any{
-			"name":        sanitizeMCPToolName(t.Name),
+			"name":        wireName,
 			"inputSchema": schema,
 		}
 		if desc != "" {
